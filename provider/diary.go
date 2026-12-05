@@ -135,8 +135,7 @@ func (d *diaryExporter) logPlay(ctx context.Context, sess *session, target write
 	if err != nil {
 		return false, err
 	}
-	date, _ := time.Parse("2006-01-02", day.Format("2006-01-02"))
-	rewatch := !relation.Earliest.IsZero() && !relation.Earliest.After(date)
+	rewatch := relation.IsRewatch(day)
 
 	var entry letterboxd.LogEntry
 	err = sess.write(func() error {

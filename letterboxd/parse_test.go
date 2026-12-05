@@ -12,19 +12,19 @@ var fixture = fakesite.Fixture
 
 func TestIsSitePage(t *testing.T) {
 	for _, name := range []string{"home_signed_out.html", "watchlist_page1.html", "film_movie.html"} {
-		if !IsSitePage(fixture(t, name)) {
+		if !isSitePage(fixture(t, name)) {
 			t.Errorf("%s: not recognized as a site page", name)
 		}
 	}
 	for _, name := range []string{"challenge.html", "forbidden.html"} {
-		if IsSitePage(fixture(t, name)) {
+		if isSitePage(fixture(t, name)) {
 			t.Errorf("%s: recognized as a site page", name)
 		}
 	}
 }
 
 func TestParseWatchlistPage(t *testing.T) {
-	page, err := ParseWatchlistPage(fixture(t, "watchlist_page1.html"))
+	page, err := parseWatchlistPage(fixture(t, "watchlist_page1.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestParseWatchlistPage(t *testing.T) {
 }
 
 func TestParseWatchlistLastPage(t *testing.T) {
-	page, err := ParseWatchlistPage(fixture(t, "watchlist_page2.html"))
+	page, err := parseWatchlistPage(fixture(t, "watchlist_page2.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,14 +60,14 @@ func TestParseWatchlistLastPage(t *testing.T) {
 // would remove every synced film from Silo.
 func TestParseWatchlistPageWithoutGridFails(t *testing.T) {
 	for _, name := range []string{"watchlist_nogrid.html", "challenge.html", "forbidden.html", "home_signed_out.html"} {
-		if _, err := ParseWatchlistPage(fixture(t, name)); !errors.Is(err, ErrUnexpectedPage) {
+		if _, err := parseWatchlistPage(fixture(t, name)); !errors.Is(err, ErrUnexpectedPage) {
 			t.Errorf("%s: err = %v, want ErrUnexpectedPage", name, err)
 		}
 	}
 }
 
 func TestParseFilmPage(t *testing.T) {
-	film, err := ParseFilmPage(fixture(t, "film_movie.html"))
+	film, err := parseFilmPage(fixture(t, "film_movie.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,27 +78,24 @@ func TestParseFilmPage(t *testing.T) {
 	if film != want {
 		t.Fatalf("film = %+v, want %+v", film, want)
 	}
-	if !film.IsMovie() {
-		t.Fatal("movie not recognized")
-	}
 }
 
 func TestParseFilmPageTV(t *testing.T) {
-	film, err := ParseFilmPage(fixture(t, "film_tv.html"))
+	film, err := parseFilmPage(fixture(t, "film_tv.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if film.IsMovie() || film.TMDBType != "tv" || film.LID != "eE5" {
+	if film.TMDBType != "tv" || film.LID != "eE5" {
 		t.Fatalf("film = %+v, want a TV entry", film)
 	}
 }
 
 func TestParseFilmPageWithoutLinks(t *testing.T) {
-	film, err := ParseFilmPage(fixture(t, "film_nolinks.html"))
+	film, err := parseFilmPage(fixture(t, "film_nolinks.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if film.TMDBID != "" || film.IMDbID != "" || film.IsMovie() || film.LID != "fF6" {
+	if film.TMDBID != "" || film.IMDbID != "" || film.TMDBType != "" || film.LID != "fF6" {
 		t.Fatalf("film = %+v, want no external ids", film)
 	}
 }
@@ -106,7 +103,7 @@ func TestParseFilmPageWithoutLinks(t *testing.T) {
 func TestParseFilmPageFallsBackToShortLink(t *testing.T) {
 	body := []byte(`<html><head><meta property="og:url" content="https://letterboxd.com/film/x-film/"><meta property="og:title" content="X Film (2001)"></head>` +
 		`<body data-tmdb-type="movie" data-tmdb-id="42"><input value="https://boxd.it/Q9z" readonly></body></html>`)
-	film, err := ParseFilmPage(body)
+	film, err := parseFilmPage(body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +114,7 @@ func TestParseFilmPageFallsBackToShortLink(t *testing.T) {
 
 func TestParseFilmPageRejectsOtherPages(t *testing.T) {
 	for _, name := range []string{"challenge.html", "home_signed_out.html", "watchlist_page1.html"} {
-		if _, err := ParseFilmPage(fixture(t, name)); !errors.Is(err, ErrUnexpectedPage) {
+		if _, err := parseFilmPage(fixture(t, name)); !errors.Is(err, ErrUnexpectedPage) {
 			t.Errorf("%s: err = %v, want ErrUnexpectedPage", name, err)
 		}
 	}
@@ -142,18 +139,18 @@ func TestTitleYear(t *testing.T) {
 }
 
 func TestParseWatchlistCountAndEmptyPage(t *testing.T) {
-	page, err := ParseWatchlistPage(fixture(t, "watchlist_page1.html"))
+	page, err := parseWatchlistPage(fixture(t, "watchlist_page1.html"))
 	if err != nil || page.Total != 5 {
 		t.Fatalf("total = %d, %v; want 5", page.Total, err)
 	}
-	page, err = ParseWatchlistPage(fixture(t, "watchlist_empty.html"))
+	page, err = parseWatchlistPage(fixture(t, "watchlist_empty.html"))
 	if err != nil || page.Total != 0 || len(page.Films) != 0 || page.NextPath != "" {
 		t.Fatalf("empty watchlist = %+v, %v", page, err)
 	}
 }
 
 func TestParseRatingsPage(t *testing.T) {
-	page, err := ParseRatingsPage(fixture(t, "ratings_page1.html"))
+	page, err := parseRatingsPage(fixture(t, "ratings_page1.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +177,7 @@ func TestParseRatingsPage(t *testing.T) {
 
 // The site's own message for a member with no ratings is an empty list.
 func TestParseEmptyRatingsPage(t *testing.T) {
-	page, err := ParseRatingsPage(fixture(t, "ratings_empty.html"))
+	page, err := parseRatingsPage(fixture(t, "ratings_empty.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,11 +189,11 @@ func TestParseEmptyRatingsPage(t *testing.T) {
 // A ratings page Silo cannot fully read fails: a tile without a rating, or no
 // grid without the empty-list message, could otherwise remove ratings.
 func TestParseRatingsPageFailures(t *testing.T) {
-	if _, err := ParseRatingsPage(fixture(t, "ratings_unrated_tile.html")); !errors.Is(err, ErrUnexpectedPage) {
+	if _, err := parseRatingsPage(fixture(t, "ratings_unrated_tile.html")); !errors.Is(err, ErrUnexpectedPage) {
 		t.Errorf("tile without a rating: err = %v, want ErrUnexpectedPage", err)
 	}
 	for _, name := range []string{"watchlist_nogrid.html", "watchlist_empty.html", "home_signed_out.html", "challenge.html"} {
-		if _, err := ParseRatingsPage(fixture(t, name)); !errors.Is(err, ErrUnexpectedPage) {
+		if _, err := parseRatingsPage(fixture(t, name)); !errors.Is(err, ErrUnexpectedPage) {
 			t.Errorf("%s: err = %v, want ErrUnexpectedPage", name, err)
 		}
 	}
@@ -209,7 +206,7 @@ func TestParseRatingsPageCountStaysInTheHeading(t *testing.T) {
 		"watched 1,204 films rated between", "<br>rated<br> between", 1)
 	body = strings.Replace(body, `<section class="sidebar">`,
 		`<section class="sidebar"><p class="profile-stats">Sample has watched 3 films</p>`, 1)
-	page, err := ParseRatingsPage([]byte(body))
+	page, err := parseRatingsPage([]byte(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +216,7 @@ func TestParseRatingsPageCountStaysInTheHeading(t *testing.T) {
 }
 
 func TestParseDiaryPage(t *testing.T) {
-	page, err := ParseDiaryPage(fixture(t, "diary_page1.html"))
+	page, err := parseDiaryPage(fixture(t, "diary_page1.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +241,7 @@ func TestParseDiaryPage(t *testing.T) {
 // An empty diary is the site's own message; a day page's link to the next
 // day is not a next page of the diary.
 func TestParseEmptyDiaryPage(t *testing.T) {
-	page, err := ParseDiaryPage(fixture(t, "diary_empty.html"))
+	page, err := parseDiaryPage(fixture(t, "diary_empty.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,11 +251,11 @@ func TestParseEmptyDiaryPage(t *testing.T) {
 }
 
 func TestParseDiaryPageFailures(t *testing.T) {
-	if _, err := ParseDiaryPage(fixture(t, "diary_bad_row.html")); !errors.Is(err, ErrUnexpectedPage) {
+	if _, err := parseDiaryPage(fixture(t, "diary_bad_row.html")); !errors.Is(err, ErrUnexpectedPage) {
 		t.Errorf("row without a date: err = %v, want ErrUnexpectedPage", err)
 	}
 	for _, name := range []string{"watchlist_page1.html", "watchlist_nogrid.html", "home_signed_out.html", "challenge.html"} {
-		if _, err := ParseDiaryPage(fixture(t, name)); !errors.Is(err, ErrUnexpectedPage) {
+		if _, err := parseDiaryPage(fixture(t, name)); !errors.Is(err, ErrUnexpectedPage) {
 			t.Errorf("%s: err = %v, want ErrUnexpectedPage", name, err)
 		}
 	}

@@ -4,6 +4,7 @@
 package fakesite
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -61,38 +62,40 @@ type Site struct {
 	// URL is the base URL to point a client at.
 	URL string
 
-	mu             sync.Mutex
-	username       string
-	films          map[string]Film // by slug
-	watchlist      []string        // LIDs, newest first
-	ratings        map[string]int  // by LID, 1 to 10
-	ratingOrder    []string        // LIDs in the ratings page's order
-	ratedReported  *int
-	watched        map[string]bool // LIDs the member has marked watched
-	diary          []DiaryEntry    // newest date first
-	viewingN       int
-	logs           int // diary entries added through the API
-	relationBroken bool
-	relationStatus int
-	derived        map[string]bool // LIDs whose rating the site derived
-	unreadableLog  bool
-	entryPatch     int // status every entry update answers, 0 for normal
-	pageSize       int
-	private        bool
-	sessions       map[string]bool
-	sessionN       int
-	rotate         bool
-	remembered     map[string]bool
-	rememberN      int
-	rotateRemember bool
-	challenge      map[string]bool
-	rateLimit      map[string]bool
-	solver         *httptest.Server
-	solverError    string
-	refused        map[string]bool
-	missing        map[string]bool
-	reported       *int
-	requests       []string
+	mu              sync.Mutex
+	username        string
+	films           map[string]Film // by slug
+	watchlist       []string        // LIDs, newest first
+	ratings         map[string]int  // by LID, 1 to 10
+	ratingOrder     []string        // LIDs in the ratings page's order
+	ratedReported   *int
+	watched         map[string]bool // LIDs the member has marked watched
+	diary           []DiaryEntry    // newest date first
+	viewingN        int
+	logs            int // diary entries added through the API
+	relationBroken  bool
+	relationStatus  int
+	derived         map[string]bool // LIDs whose rating the site derived
+	unreadableLog   bool
+	entryPatch      int // status every entry update answers, 0 for normal
+	pageSize        int
+	private         bool
+	sessions        map[string]bool
+	sessionN        int
+	rotate          bool
+	remembered      map[string]bool
+	rememberN       int
+	rotateRemember  bool
+	challenge       map[string]bool
+	challengeProbes bool
+	writeProbes     int
+	rateLimit       map[string]bool
+	solver          *httptest.Server
+	solverError     string
+	refused         map[string]bool
+	missing         map[string]bool
+	reported        *int
+	requests        []string
 }
 
 // New starts a fake site for member "samplemember".
@@ -310,6 +313,14 @@ func (s *Site) RelationStatus(status int) { s.mu.Lock(); s.relationStatus = stat
 // Logs counts the diary entries added through the site's API.
 func (s *Site) Logs() int { s.mu.Lock(); defer s.mu.Unlock(); return s.logs }
 
+// WriteProbes counts watchlist writes targeting an unknown film LID, which
+// SessionCanWrite uses to probe whether a session can write.
+func (s *Site) WriteProbes() int { s.mu.Lock(); defer s.mu.Unlock(); return s.writeProbes }
+
+// ChallengeWriteProbes makes watchlist write probes answer with a Cloudflare
+// challenge.
+func (s *Site) ChallengeWriteProbes(on bool) { s.mu.Lock(); s.challengeProbes = on; s.mu.Unlock() }
+
 func (s *Site) sortDiary() {
 	sort.SliceStable(s.diary, func(i, j int) bool { return s.diary[i].Date > s.diary[j].Date })
 }
@@ -395,6 +406,14 @@ func (s *Site) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write(Fixture(s.t, "challenge.html"))
 		return
+	}
+	if s.isWriteProbe(r) {
+		s.writeProbes++
+		if s.challengeProbes {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write(Fixture(s.t, "challenge.html"))
+			return
+		}
 	}
 	if s.rateLimit[r.URL.Path] {
 		w.Header().Set("Retry-After", "120")
@@ -867,6 +886,21 @@ func (s *Site) externalRedirect(w http.ResponseWriter, r *http.Request, path str
 		}
 	}
 	http.NotFound(w, r)
+}
+
+// isWriteProbe reports whether r is a SessionCanWrite probe: a watchlist
+// removal PATCH targeting a film LID not present on the site.
+func (s *Site) isWriteProbe(r *http.Request) bool {
+	if r.Method != http.MethodPatch || !strings.HasPrefix(r.URL.Path, "/api/v0/me/watchlist/") {
+		return false
+	}
+	lid := strings.TrimPrefix(r.URL.Path, "/api/v0/me/watchlist/")
+	if _, known := s.filmByLID(lid); known {
+		return false
+	}
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return string(body) == `{"inWatchlist":false}`
 }
 
 func (s *Site) patchWatchlist(w http.ResponseWriter, r *http.Request, lid string, signedIn bool) {

@@ -11,7 +11,6 @@ import (
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
-	"github.com/bulderi/silo-plugin-letterboxd/letterboxd"
 )
 
 var testFilms = []fakesite.Film{
@@ -472,7 +471,7 @@ func TestCookieLoneRefusedFilmKeepsConnection(t *testing.T) {
 	if resp.GetFault() != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
 		t.Fatalf("resp = %v", resp)
 	}
-	if n := h.site.CountRequests("PATCH /api/v0/me/watchlist/" + letterboxd.ProbeLID); n != 1 {
+	if n := h.site.WriteProbes(); n != 1 {
 		t.Fatalf("cookie checks = %d, want 1", n)
 	}
 	if len(h.site.Watchlist()) != 0 {
@@ -485,7 +484,7 @@ func TestCookieFailedCheckKeepsConnection(t *testing.T) {
 	h := newHarness(t)
 	h.connectCookie()
 	h.site.ExpireSessions()
-	h.site.Challenge("/api/v0/me/watchlist/"+letterboxd.ProbeLID, true)
+	h.site.ChallengeWriteProbes(true)
 	resp := h.apply(movieEvent("1", opAdd, "letterboxd:aA1", nil))
 	if resp.GetFault() != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
 		t.Fatalf("resp = %v", resp)
@@ -505,7 +504,7 @@ func TestCookieRefusalThenRateLimitKeepsConnection(t *testing.T) {
 	if resp.GetFault() != nil || len(resp.GetResults()) != 2 {
 		t.Fatalf("resp = %v", resp)
 	}
-	if n := h.site.CountRequests("PATCH /api/v0/me/watchlist/" + letterboxd.ProbeLID); n != 0 {
+	if n := h.site.WriteProbes(); n != 0 {
 		t.Fatalf("cookie checks = %d during a rate limit, want 0", n)
 	}
 }

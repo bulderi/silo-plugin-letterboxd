@@ -113,7 +113,7 @@ func main() {
 	fmt.Printf("   %d rated films\n", len(ratings))
 
 	step("read diary")
-	entries, err := readList(ctx, client, letterboxd.ListDiary, username)
+	entries, err := client.ReadList(ctx, letterboxd.ListDiary, username)
 	if err != nil {
 		fail("%v", err)
 	}
@@ -176,7 +176,7 @@ func checkDiaryWrite(ctx context.Context, client *letterboxd.Client, username st
 	if err != nil {
 		fail("rewatch check: %v", err)
 	}
-	rewatch := !relation.Earliest.IsZero()
+	rewatch := relation.IsRewatch(today)
 	entry, err := client.LogFilm(ctx, film.LID, film.Slug, today, rewatch, relation.Rating)
 	if err != nil {
 		fail("log: %v", err)
@@ -235,7 +235,7 @@ func checkFilmRelation(ctx context.Context, client *letterboxd.Client, oldest le
 	if err != nil {
 		fail("diary entry date %q: %v", oldest.WatchedOn, err)
 	}
-	if earliest.IsZero() || earliest.After(entry) {
+	if !relation.IsRewatch(entry) {
 		fail("earliest entry %v, want one on or before the diary entry of %s", earliest, oldest.WatchedOn)
 	}
 	fmt.Printf("   earliest entry %s, diary entry %s: a new entry would be a rewatch with rating %d/10\n",
@@ -271,7 +271,7 @@ func checkRatingWrite(ctx context.Context, client *letterboxd.Client, username s
 			fail("rate %d: %v (check %s/film/%s/)", rating, err, letterboxd.DefaultBaseURL, film.Slug)
 		}
 		// The most recently rated film is the first on the first page.
-		page, err := client.ListPage(ctx, letterboxd.ListRatings, letterboxd.ListPath(letterboxd.ListRatings, username))
+		page, err := client.FirstListPage(ctx, letterboxd.ListRatings, username)
 		if err != nil {
 			fail("%v", err)
 		}
@@ -302,7 +302,7 @@ func checkRatingWrite(ctx context.Context, client *letterboxd.Client, username s
 // first in the most-recently-rated order.
 func checkRerate(ctx context.Context, client *letterboxd.Client, username string, film letterboxd.FilmPage, old int) {
 	step("change an older rating and set it back")
-	page, err := client.ListPage(ctx, letterboxd.ListRatings, letterboxd.ListPath(letterboxd.ListRatings, username))
+	page, err := client.FirstListPage(ctx, letterboxd.ListRatings, username)
 	if err != nil {
 		fail("%v", err)
 	}
@@ -317,7 +317,7 @@ func checkRerate(ctx context.Context, client *letterboxd.Client, username string
 		if err := client.SetRating(ctx, film.LID, film.Slug, rating); err != nil {
 			fail("rate %d: %v (your rating was %d/10: %s/film/%s/)", rating, err, old, letterboxd.DefaultBaseURL, film.Slug)
 		}
-		page, err := client.ListPage(ctx, letterboxd.ListRatings, letterboxd.ListPath(letterboxd.ListRatings, username))
+		page, err := client.FirstListPage(ctx, letterboxd.ListRatings, username)
 		if err != nil {
 			fail("%v (your rating was %d/10)", err, old)
 		}
@@ -389,19 +389,8 @@ func fail(format string, args ...any) {
 	os.Exit(1)
 }
 
-// readList reads a whole list the way the plugin does.
-func readList(ctx context.Context, client *letterboxd.Client, kind letterboxd.ListKind, username string) ([]letterboxd.Poster, error) {
-	reader := letterboxd.NewListReader(kind, username)
-	for !reader.Done() {
-		if err := reader.ReadPage(ctx, client); err != nil {
-			return nil, err
-		}
-	}
-	return reader.Films()
-}
-
 func readWatchlist(ctx context.Context, client *letterboxd.Client, username string) (map[string]bool, error) {
-	films, err := readList(ctx, client, letterboxd.ListWatchlist, username)
+	films, err := client.ReadList(ctx, letterboxd.ListWatchlist, username)
 	lids := make(map[string]bool, len(films))
 	for _, film := range films {
 		lids[film.LID] = true
@@ -410,7 +399,7 @@ func readWatchlist(ctx context.Context, client *letterboxd.Client, username stri
 }
 
 func readRatings(ctx context.Context, client *letterboxd.Client, username string) (map[string]int, error) {
-	films, err := readList(ctx, client, letterboxd.ListRatings, username)
+	films, err := client.ReadList(ctx, letterboxd.ListRatings, username)
 	ratings := make(map[string]int, len(films))
 	for _, film := range films {
 		ratings[film.LID] = film.Rating

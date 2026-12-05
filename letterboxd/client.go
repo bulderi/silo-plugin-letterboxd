@@ -174,8 +174,8 @@ func New(opts Options) (*Client, error) {
 	return &Client{base: base, http: hc, throttle: opts.Throttle, solver: opts.FlareSolverr, solved: opts.Solved}, nil
 }
 
-// ProbeLID is a film ID that cannot exist; see SessionCanWrite.
-const ProbeLID = "zZzZzZzZzZzZzZzZ"
+// probeLID is a film ID that cannot exist; see SessionCanWrite.
+const probeLID = "zZzZzZzZzZzZzZzZ"
 
 // stayOnSite refuses a redirect that leaves the base scheme and host. The
 // client's cookie jar matches on the domain alone and ignores Secure, so this
@@ -248,7 +248,7 @@ func (c *Client) IsSignedInAs(ctx context.Context, username string) (bool, error
 // without changing anything: it asks that a film that cannot exist not be on
 // the watchlist. The site answers 404 to a live session and 403 to a dead one.
 func (c *Client) SessionCanWrite(ctx context.Context) (bool, error) {
-	switch err := c.SetInWatchlist(ctx, ProbeLID, "", false); {
+	switch err := c.SetInWatchlist(ctx, probeLID, "", false); {
 	case err == nil, errors.Is(err, ErrNotFound):
 		return true, nil
 	case errors.Is(err, ErrSignedOut):
@@ -264,7 +264,7 @@ func (c *Client) Home(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !IsSitePage(resp.body) {
+	if !isSitePage(resp.body) {
 		return fmt.Errorf("front page: %w", ErrUnexpectedPage)
 	}
 	return nil
@@ -283,18 +283,21 @@ func (c *Client) DebugPage(ctx context.Context, path string) (status int, finalP
 	return resp.status, resp.path, resp.body, cookieNames, nil
 }
 
-// lists is where each member list starts, relative to the member's page, and
-// how its pages read.
+// lists is where each member list starts, relative to the member's page,
+// whether challenged pages may go through FlareSolverr, and how its pages read.
+// Watchlists never go through FlareSolverr because a private watchlist reads
+// as refused when signed out.
 var lists = map[ListKind]struct {
-	name  string
-	path  string
-	parse func([]byte) (ListPage, error)
+	name     string
+	path     string
+	solvable bool
+	parse    func([]byte) (ListPage, error)
 }{
-	ListWatchlist: {"watchlist", "/watchlist/", ParseWatchlistPage},
+	ListWatchlist: {"watchlist", "/watchlist/", false, parseWatchlistPage},
 	// Most recently rated first, so a read can stop once it reaches films it
 	// has seen.
-	ListRatings: {"ratings", "/films/rated/.5-5/by/rated-date/", ParseRatingsPage},
-	ListDiary:   {"diary", "/diary/films/", ParseDiaryPage},
+	ListRatings: {"ratings", "/films/rated/.5-5/by/rated-date/", true, parseRatingsPage},
+	ListDiary:   {"diary", "/diary/films/", true, parseDiaryPage},
 }
 
 // String is the list's name: "watchlist", "ratings", or "diary".
@@ -325,13 +328,34 @@ func DiaryDayPath(username string, day time.Time) string {
 	return memberPath(username) + day.Format("/diary/films/for/2006/01/02/")
 }
 
-// ListPage loads one page of a member's list: a path from ListPath, a
-// previous page's NextPath, or for the diary DiaryDayPath. A private list
-// read without a valid session is ErrForbidden. A challenged ratings or diary
-// page is loaded through FlareSolverr when one is set; a watchlist page is
-// not, because a private watchlist reads as refused signed out.
-func (c *Client) ListPage(ctx context.Context, kind ListKind, path string) (ListPage, error) {
-	return c.listPage(ctx, kind, path, kind != ListWatchlist)
+// FirstListPage loads the first page of a member's list. A private list read
+// without a valid session is ErrForbidden. A challenged ratings or diary page
+// is loaded through FlareSolverr when one is set; a watchlist page is not.
+func (c *Client) FirstListPage(ctx context.Context, kind ListKind, username string) (ListPage, error) {
+	return c.readListPage(ctx, kind, ListPath(kind, username))
+}
+
+// ReadList reads every page of a member's list in the site's order and checks
+// that the films read match the entry count reported by the first page.
+func (c *Client) ReadList(ctx context.Context, kind ListKind, username string) ([]Poster, error) {
+	if _, ok := lists[kind]; !ok {
+		return nil, fmt.Errorf("%s: %w", kind, ErrUnexpectedPage)
+	}
+	reader := NewListReader(kind, username)
+	for !reader.Done() {
+		if err := reader.ReadPage(ctx, c); err != nil {
+			return nil, err
+		}
+	}
+	return reader.Films()
+}
+
+func (c *Client) readListPage(ctx context.Context, kind ListKind, path string) (ListPage, error) {
+	list, ok := lists[kind]
+	if !ok {
+		return ListPage{}, fmt.Errorf("%s: %w", kind, ErrUnexpectedPage)
+	}
+	return c.listPage(ctx, kind, path, list.solvable)
 }
 
 func (c *Client) listPage(ctx context.Context, kind ListKind, path string, solvable bool) (ListPage, error) {
@@ -363,7 +387,7 @@ func (c *Client) Film(ctx context.Context, slug string) (FilmPage, error) {
 	if err != nil {
 		return FilmPage{}, err
 	}
-	film, err := ParseFilmPage(resp.body)
+	film, err := parseFilmPage(resp.body)
 	if err != nil {
 		return FilmPage{}, fmt.Errorf("film %s: %w", slug, err)
 	}
@@ -387,7 +411,7 @@ func (c *Client) FilmByExternalID(ctx context.Context, namespace, id string) (Fi
 	if !strings.Contains(resp.path, "/film/") {
 		return FilmPage{}, ErrNotFound
 	}
-	film, err := ParseFilmPage(resp.body)
+	film, err := parseFilmPage(resp.body)
 	if err != nil {
 		return FilmPage{}, fmt.Errorf("%s %s: %w", namespace, id, err)
 	}
@@ -425,6 +449,17 @@ type Relation struct {
 	// derived rather than the member set (isDerivedRating) counts as none, so
 	// logging never turns it into one the member gave.
 	Rating int
+}
+
+// IsRewatch reports whether Letterboxd's Log form ticks "rewatch" for an entry
+// dated on day: true when Earliest is set and on or before day's calendar date.
+func (r Relation) IsRewatch(day time.Time) bool {
+	if r.Earliest.IsZero() {
+		return false
+	}
+	earliest := time.Date(r.Earliest.Year(), r.Earliest.Month(), r.Earliest.Day(), 0, 0, 0, 0, time.UTC)
+	date := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)
+	return !earliest.After(date)
 }
 
 // FilmRelation asks the endpoint the site's Log form asks, by the film's UID.

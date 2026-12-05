@@ -58,17 +58,11 @@ func NewListReader(kind ListKind, username string) *ListReader {
 // read is not the whole list, so Films skips the entry-count check.
 func (r *ListReader) StopWhen(stop func(ListPage) bool) { r.stop = stop }
 
-// Stopped reports whether StopWhen ended the read before the last page.
-func (r *ListReader) Stopped() bool { return r.stopped }
-
 // FirstPage is the films of the first page, once it is read.
 func (r *ListReader) FirstPage() []Poster { return r.firstPage }
 
 // Total is the entry count the first page reported, or -1.
 func (r *ListReader) Total() int { return r.total }
-
-// Kind is the list the reader reads.
-func (r *ListReader) Kind() ListKind { return r.kind }
 
 // Done reports whether every page has been read.
 func (r *ListReader) Done() bool { return r.next == "" }
@@ -79,13 +73,16 @@ func (r *ListReader) PagesRead() int { return r.pages }
 // ReadPage reads the next page. On error the reader is unchanged, so the same
 // page can be read again.
 func (r *ListReader) ReadPage(ctx context.Context, c *Client) error {
+	if _, ok := lists[r.kind]; !ok {
+		return fmt.Errorf("%s: %w", r.kind, ErrUnexpectedPage)
+	}
 	if r.Done() {
 		return nil
 	}
 	if r.pages >= maxListPages || r.seenPaths[r.next] {
 		return errors.New("letterboxd list pagination did not end")
 	}
-	page, err := c.ListPage(ctx, r.kind, r.next)
+	page, err := c.readListPage(ctx, r.kind, r.next)
 	if err != nil {
 		return err
 	}
@@ -118,6 +115,9 @@ func (r *ListReader) ReadPage(ctx context.Context, c *Client) error {
 // It fails when the films read do not match the entry count the first page
 // reported, since a short list would look like removals.
 func (r *ListReader) Films() ([]Poster, error) {
+	if _, ok := lists[r.kind]; !ok {
+		return nil, fmt.Errorf("%s: %w", r.kind, ErrUnexpectedPage)
+	}
 	if !r.Done() {
 		return nil, errors.New("letterboxd list read is not finished")
 	}

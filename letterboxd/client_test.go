@@ -46,11 +46,11 @@ func TestSessionRestoredFromCookies(t *testing.T) {
 		t.Fatal(err)
 	}
 	second.SetSession(first.Session())
-	if _, err := second.ListPage(ctx, ListWatchlist, ListPath(ListWatchlist, site.Username())); err != nil {
+	if _, err := second.FirstListPage(ctx, ListWatchlist, site.Username()); err != nil {
 		t.Fatalf("restored session cannot read the private watchlist: %v", err)
 	}
 	site.ExpireSessions()
-	if _, err := second.ListPage(ctx, ListWatchlist, ListPath(ListWatchlist, site.Username())); !errors.Is(err, ErrForbidden) {
+	if _, err := second.FirstListPage(ctx, ListWatchlist, site.Username()); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expired session: err = %v, want ErrForbidden", err)
 	}
 }
@@ -60,14 +60,14 @@ func TestWatchlistPages(t *testing.T) {
 	site.SetPageSize(1)
 	site.SetWatchlist("aA1", "bB2")
 	ctx := context.Background()
-	page, err := client.ListPage(ctx, ListWatchlist, ListPath(ListWatchlist, "SampleMember"))
+	page, err := client.FirstListPage(ctx, ListWatchlist, "SampleMember")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(page.Films) != 1 || page.Films[0].LID != "aA1" || page.NextPath == "" {
 		t.Fatalf("page 1 = %+v", page)
 	}
-	page, err = client.ListPage(ctx, ListWatchlist, page.NextPath)
+	page, err = client.listPage(ctx, ListWatchlist, page.NextPath, false)
 	if err != nil || len(page.Films) != 1 || page.Films[0].LID != "bB2" || page.NextPath != "" {
 		t.Fatalf("page 2 = %+v, %v", page, err)
 	}
@@ -80,24 +80,24 @@ func TestWatchlistErrors(t *testing.T) {
 	path := ListPath(ListWatchlist, site.Username())
 
 	site.SetPrivate(true)
-	if _, err := client.ListPage(ctx, ListWatchlist, path); !errors.Is(err, ErrForbidden) {
+	if _, err := client.FirstListPage(ctx, ListWatchlist, site.Username()); !errors.Is(err, ErrForbidden) {
 		t.Errorf("private: err = %v, want ErrForbidden", err)
 	}
 	site.SetPrivate(false)
-	if _, err := client.ListPage(ctx, ListWatchlist, ListPath(ListWatchlist, "nobody")); !errors.Is(err, ErrNotFound) {
+	if _, err := client.FirstListPage(ctx, ListWatchlist, "nobody"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("missing: err = %v, want ErrNotFound", err)
 	}
 	site.Challenge(path, true)
-	if _, err := client.ListPage(ctx, ListWatchlist, path); !errors.Is(err, ErrChallenge) {
+	if _, err := client.FirstListPage(ctx, ListWatchlist, site.Username()); !errors.Is(err, ErrChallenge) {
 		t.Errorf("challenge: err = %v, want ErrChallenge", err)
 	}
 	site.Challenge(path, false)
 	site.RateLimit(path, true)
 	var rl *RateLimitError
-	if _, err := client.ListPage(ctx, ListWatchlist, path); !errors.As(err, &rl) || rl.RetryAfter != 2*time.Minute {
+	if _, err := client.FirstListPage(ctx, ListWatchlist, site.Username()); !errors.As(err, &rl) || rl.RetryAfter != 2*time.Minute {
 		t.Errorf("rate limit: err = %v", err)
 	}
-	if _, err := client.ListPage(ctx, ListWatchlist, "https://example.com/x/"); !errors.Is(err, ErrUnexpectedPage) {
+	if _, err := client.listPage(ctx, ListWatchlist, "https://example.com/x/", false); !errors.Is(err, ErrUnexpectedPage) {
 		t.Errorf("foreign path: err = %v", err)
 	}
 }
@@ -212,13 +212,55 @@ func TestUnknownListKind(t *testing.T) {
 	if path := ListPath(unknown, site.Username()); path != "" {
 		t.Errorf("path = %q, want none", path)
 	}
-	if _, err := client.ListPage(context.Background(), unknown, "/samplemember/"); !errors.Is(err, ErrUnexpectedPage) {
-		t.Errorf("err = %v, want ErrUnexpectedPage", err)
+	if _, err := client.FirstListPage(context.Background(), unknown, site.Username()); !errors.Is(err, ErrUnexpectedPage) {
+		t.Errorf("FirstListPage err = %v, want ErrUnexpectedPage", err)
+	}
+	if _, err := client.ReadList(context.Background(), unknown, site.Username()); !errors.Is(err, ErrUnexpectedPage) {
+		t.Errorf("ReadList err = %v, want ErrUnexpectedPage", err)
+	}
+	if _, err := NewListReader(unknown, site.Username()).Films(); !errors.Is(err, ErrUnexpectedPage) {
+		t.Errorf("ListReader.Films err = %v, want ErrUnexpectedPage", err)
 	}
 	if got := unknown.String(); got != "list 99" {
 		t.Errorf("String() = %q", got)
 	}
 	if n := len(site.Requests()); n != 0 {
 		t.Errorf("%d requests for an unknown list", n)
+	}
+}
+
+func TestRelationIsRewatch(t *testing.T) {
+	stockholm := time.FixedZone("CET", 3600)
+	day := time.Date(2026, 11, 16, 23, 30, 0, 0, stockholm)
+	cases := []struct {
+		name     string
+		earliest time.Time
+		want     bool
+	}{
+		{"none", time.Time{}, false},
+		{"before", time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC), true},
+		{"same day", time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC), true},
+		{"after", time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC), false},
+	}
+	for _, tc := range cases {
+		if got := (Relation{Earliest: tc.earliest}).IsRewatch(day); got != tc.want {
+			t.Errorf("%s: IsRewatch(%v) = %v, want %v", tc.name, day, got, tc.want)
+		}
+	}
+}
+
+func TestReadListAndFirstListPage(t *testing.T) {
+	site, client := newSite(t)
+	site.SetPageSize(1)
+	site.SetWatchlist("aA1", "bB2")
+	ctx := context.Background()
+
+	first, err := client.FirstListPage(ctx, ListWatchlist, site.Username())
+	if err != nil || len(first.Films) != 1 || first.Films[0].LID != "aA1" || first.NextPath == "" {
+		t.Fatalf("FirstListPage = %+v, %v", first, err)
+	}
+	all, err := client.ReadList(ctx, ListWatchlist, site.Username())
+	if err != nil || len(all) != 2 || all[0].LID != "aA1" || all[1].LID != "bB2" {
+		t.Fatalf("ReadList = %+v, %v", all, err)
 	}
 }

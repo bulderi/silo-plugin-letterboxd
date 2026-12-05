@@ -52,10 +52,6 @@ type FilmPage struct {
 	IMDbID   string
 }
 
-// IsMovie reports whether the film maps to a TMDB movie. Letterboxd lists
-// some TV miniseries and specials as films; those carry TMDB type "tv".
-func (f FilmPage) IsMovie() bool { return f.TMDBType == "movie" }
-
 var (
 	personPattern    = regexp.MustCompile(`person\s*=\s*\{\s*username:`)
 	imdbPattern      = regexp.MustCompile(`imdb\.com/title/(tt\d+)`)
@@ -78,14 +74,14 @@ var ErrUnexpectedPage = errors.New("letterboxd page has an unexpected structure"
 // ValidLID reports whether s looks like a Letterboxd LID.
 func ValidLID(s string) bool { return len(s) <= 16 && lidPattern.MatchString(s) }
 
-// IsSitePage reports whether body is a page of the Letterboxd site rather
+// isSitePage reports whether body is a page of the Letterboxd site rather
 // than an error or challenge page: every site page carries an inline
 // `person = { username: ..., loggedIn: ... }` script.
 //
 // That script cannot tell who is signed in. Letterboxd serves the same cached
 // guest template to everyone and fills in the member with JavaScript, so it
 // reads `loggedIn: false` even for a signed-in session.
-func IsSitePage(body []byte) bool { return personPattern.Match(body) }
+func isSitePage(body []byte) bool { return personPattern.Match(body) }
 
 // TitleYear splits a display name such as "Parasite (2019)".
 func TitleYear(name string) (string, int) {
@@ -97,7 +93,7 @@ func TitleYear(name string) (string, int) {
 	return name, 0
 }
 
-// ParseWatchlistPage reads the film grid, the "older" pagination link, and
+// parseWatchlistPage reads the film grid, the "older" pagination link, and
 // the watchlist's total entry count. Only posters inside grid items count, so
 // sidebar or promo posters never leak into the watchlist.
 //
@@ -105,16 +101,16 @@ func TitleYear(name string) (string, int) {
 // reports zero entries; otherwise it is ErrUnexpectedPage. Reading "no films"
 // from a page that merely failed to parse would delete every synced item in
 // Silo.
-func ParseWatchlistPage(body []byte) (ListPage, error) {
+func parseWatchlistPage(body []byte) (ListPage, error) {
 	return parseListPage(body, false)
 }
 
-// ParseRatingsPage reads one page of a member's rated films
+// parseRatingsPage reads one page of a member's rated films
 // (/<member>/films/rated/.5-5/): the films with the member's rating, the next
 // page link, and the number of rated films from the page heading. Every film
 // on the page must show a rating, and a page without films is an empty list
 // only when the page says the member has rated none.
-func ParseRatingsPage(body []byte) (ListPage, error) {
+func parseRatingsPage(body []byte) (ListPage, error) {
 	page, err := parseListPage(body, true)
 	if err != nil {
 		return ListPage{}, err
@@ -128,7 +124,7 @@ func ParseRatingsPage(body []byte) (ListPage, error) {
 }
 
 func parseListPage(body []byte, ratings bool) (ListPage, error) {
-	if !IsSitePage(body) {
+	if !isSitePage(body) {
 		return ListPage{}, ErrUnexpectedPage
 	}
 	page := ListPage{Total: -1}
@@ -203,13 +199,13 @@ func parseListPage(body []byte, ratings bool) (ListPage, error) {
 	}
 }
 
-// ParseDiaryPage reads one page of a member's film diary
+// parseDiaryPage reads one page of a member's film diary
 // (/<member>/diary/films/, or one day's /<member>/diary/films/for/Y/M/D/):
 // one Poster per entry, with the entry's id and date, and the next page of
 // the diary. Every entry row must carry its film, id, and date. A page
 // without entries is an empty diary only when the page says so.
-func ParseDiaryPage(body []byte) (ListPage, error) {
-	if !IsSitePage(body) {
+func parseDiaryPage(body []byte) (ListPage, error) {
+	if !isSitePage(body) {
 		return ListPage{}, ErrUnexpectedPage
 	}
 	page := ListPage{Total: -1}
@@ -288,8 +284,8 @@ func ratedClass(classAttr string) (int, bool) {
 	return 0, false
 }
 
-// ParseFilmPage reads a film page's identifiers.
-func ParseFilmPage(body []byte) (FilmPage, error) {
+// parseFilmPage reads a film page's identifiers.
+func parseFilmPage(body []byte) (FilmPage, error) {
 	var film FilmPage
 	var posters []Poster
 	z := html.NewTokenizer(bytes.NewReader(body))

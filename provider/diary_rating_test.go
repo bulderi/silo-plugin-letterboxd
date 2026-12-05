@@ -158,8 +158,11 @@ func TestLoggedEntriesSurviveRestartAndDeletion(t *testing.T) {
 	if got := h.site.Ratings()["bB2"]; got != 6 {
 		t.Fatalf("film rating = %d, want 6", got)
 	}
-	if entry, found, err := h.p.accounts.newestEntry(t.Context(), h.site.Username(), "bB2"); err != nil || found {
-		t.Fatalf("deleted entry still recorded: %v (%v)", entry, err)
+	// A second rating does not look up the deleted entry again.
+	before := h.site.CountRequests("GET /api/v0/log-entry/")
+	rate(t, h, "gone-again", "bB2", 8)
+	if got := h.site.CountRequests("GET /api/v0/log-entry/") - before; got != 0 {
+		t.Fatalf("looked up deleted entry %d more times, want 0", got)
 	}
 }
 
@@ -254,8 +257,11 @@ func TestEntryGoneBeforeTheUpdate(t *testing.T) {
 	if got := h.site.Ratings()["aA1"]; got != 7 {
 		t.Fatalf("film rating = %d, want 7", got)
 	}
-	if entry, found, err := h.p.accounts.newestEntry(t.Context(), h.site.Username(), "aA1"); err != nil || found {
-		t.Fatalf("entry still recorded: %v (%v)", entry, err)
+	// A subsequent rating does not look up the forgotten entry again.
+	before := h.site.CountRequests("GET /api/v0/log-entry/")
+	rate(t, h, "rate-again", "aA1", 9)
+	if got := h.site.CountRequests("GET /api/v0/log-entry/") - before; got != 0 {
+		t.Fatalf("looked up forgotten entry %d more times, want 0", got)
 	}
 }
 

@@ -846,6 +846,50 @@ func TestPageTokenBelongsToOneAccount(t *testing.T) {
 	}
 }
 
+func TestConcurrentPageTokenRejectedWithoutRace(t *testing.T) {
+	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
+	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
+	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4")
+	h.connectCookie()
+	watchlist := []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST}
+	first, err := h.p.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{Context: h.authContext(), StateKinds: watchlist})
+	if err != nil || first.GetFault() != nil || first.GetNextPageToken() == "" {
+		t.Fatalf("first page = %v, %v; want a page token", first, err)
+	}
+
+	token := first.GetNextPageToken()
+	start := make(chan struct{})
+	resps := make([]*pluginv1.WatchSyncListRemoteStateResponse, 2)
+	var wg sync.WaitGroup
+	for i := range resps {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			resps[idx], _ = h.p.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+				Context: h.authContext(), StateKinds: watchlist, PageToken: token,
+			})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var okCount, faultCount int
+	for _, resp := range resps {
+		if resp.GetFault() == nil {
+			okCount++
+		} else {
+			faultCount++
+			if len(resp.GetItems()) != 0 {
+				t.Errorf("rejected concurrent request returned items: %v", resp)
+			}
+		}
+	}
+	if okCount != 1 || faultCount != 1 {
+		t.Fatalf("ok=%d fault=%d, want 1 succeeded and 1 rejected", okCount, faultCount)
+	}
+}
+
 func TestApplyEventsAddAndRemove(t *testing.T) {
 	h := newHarness(t)
 	h.site.SetWatchlist("bB2")
@@ -960,24 +1004,24 @@ func TestRefreshAndGetAccount(t *testing.T) {
 func TestFilmCacheShardsStayWithinHostLimits(t *testing.T) {
 	store := newMemStore()
 	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
-	cache := newFilmCache(store, func() time.Time { return now })
-	if err := cache.load(context.Background()); err != nil {
+	catalog := newFilmCatalog(store, func() time.Time { return now }, nil)
+	if err := catalog.loadStore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 5000; i++ {
-		cache.put(cachedFilm{
+		catalog.put(cachedFilm{
 			LID: fmt.Sprintf("L%05d", i), Slug: fmt.Sprintf("film-number-%d", i), Title: strings.Repeat("Title ", 20),
 			TMDBID: fmt.Sprint(100000 + i), TMDBType: "movie", CheckedAt: now.Unix() - int64(i),
 		})
 	}
-	if err := cache.flush(context.Background()); err != nil {
+	if err := catalog.flushStore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(store.values) > cacheShards {
 		t.Fatalf("%d keys, want at most %d", len(store.values), cacheShards)
 	}
-	reloaded := newFilmCache(store, func() time.Time { return now })
-	if err := reloaded.load(context.Background()); err != nil {
+	reloaded := newFilmCatalog(store, func() time.Time { return now }, nil)
+	if err := reloaded.loadStore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if film, ok := reloaded.byExternal("tmdb", "100042"); !ok || film.LID != "L00042" {
@@ -987,13 +1031,13 @@ func TestFilmCacheShardsStayWithinHostLimits(t *testing.T) {
 
 func TestFilmCacheExpiry(t *testing.T) {
 	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
-	cache := newFilmCache(nil, func() time.Time { return now })
-	cache.put(cachedFilm{LID: "aA1", TMDBID: "1", TMDBType: "movie", CheckedAt: now.Add(-100 * 24 * time.Hour).Unix()})
-	cache.put(cachedFilm{LID: "eE5", TMDBID: "5", TMDBType: "tv", CheckedAt: now.Add(-40 * 24 * time.Hour).Unix()})
-	if _, ok := cache.byLIDFresh("aA1"); !ok {
+	catalog := newFilmCatalog(nil, func() time.Time { return now }, nil)
+	catalog.put(cachedFilm{LID: "aA1", TMDBID: "1", TMDBType: "movie", CheckedAt: now.Add(-100 * 24 * time.Hour).Unix()})
+	catalog.put(cachedFilm{LID: "eE5", TMDBID: "5", TMDBType: "tv", CheckedAt: now.Add(-40 * 24 * time.Hour).Unix()})
+	if _, ok := catalog.byLIDFresh("aA1"); !ok {
 		t.Error("a 100-day-old movie entry should still be fresh")
 	}
-	if _, ok := cache.byLIDFresh("eE5"); ok {
+	if _, ok := catalog.byLIDFresh("eE5"); ok {
 		t.Error("a 40-day-old non-movie entry should be rechecked")
 	}
 }
@@ -1034,8 +1078,8 @@ func TestFilmCacheFlushWaitsForLoad(t *testing.T) {
 	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	store := &failingStore{memStore: newMemStore()}
-	stored := newFilmCache(store, clock)
-	if err := stored.load(context.Background()); err != nil {
+	stored := newFilmCatalog(store, clock, nil)
+	if err := stored.loadStore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	// Two films that share a shard: one stored earlier, one looked up later.
@@ -1046,30 +1090,30 @@ func TestFilmCacheFlushWaitsForLoad(t *testing.T) {
 		}
 	}
 	stored.put(cachedFilm{LID: first, TMDBID: "1", TMDBType: "movie", CheckedAt: now.Unix() - 10})
-	if err := stored.flush(context.Background()); err != nil {
+	if err := stored.flushStore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
 	store.failing = true
-	restarted := newFilmCache(store, clock)
-	if err := restarted.load(context.Background()); err == nil {
+	restarted := newFilmCatalog(store, clock, nil)
+	if err := restarted.loadStore(context.Background()); err == nil {
 		t.Fatal("load should fail while the store is unreachable")
 	}
 	restarted.put(cachedFilm{LID: second, TMDBID: "2", TMDBType: "movie", CheckedAt: now.Unix()})
 	// A newer lookup of the stored film must win over the stored copy.
 	restarted.put(cachedFilm{LID: first, TMDBID: "1-newer", TMDBType: "movie", CheckedAt: now.Unix()})
-	if err := restarted.flush(context.Background()); err != nil {
+	if err := restarted.flushStore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	store.failing = false
-	if err := restarted.load(context.Background()); err != nil {
+	if err := restarted.loadStore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.flush(context.Background()); err != nil {
+	if err := restarted.flushStore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	check := newFilmCache(store, clock)
-	if err := check.load(context.Background()); err != nil {
+	check := newFilmCatalog(store, clock, nil)
+	if err := check.loadStore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	for _, lid := range []string{first, second} {
@@ -1082,33 +1126,52 @@ func TestFilmCacheFlushWaitsForLoad(t *testing.T) {
 	}
 }
 
-func TestSnapshotLifetimeAndTokens(t *testing.T) {
-	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
-	store := newSnapshotStore(30*time.Minute, func() time.Time { return now })
-	snap, err := store.start("samplemember", letterboxd.ListWatchlist)
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := store.nextToken(snap)
-	if _, ok := store.resume(first, "someoneelse", letterboxd.ListWatchlist); ok {
-		t.Fatal("another account resumed the snapshot")
-	}
-	if _, ok := store.resume(first, "samplemember", letterboxd.ListRatings); ok {
-		t.Fatal("a ratings traversal resumed a watchlist snapshot")
-	}
-	for i := 0; i < 3; i++ { // in use for 60 minutes in total
-		now = now.Add(20 * time.Minute)
-		if _, ok := store.resume(first, "samplemember", letterboxd.ListWatchlist); !ok {
-			t.Fatalf("snapshot in use expired after %d minutes", 20*(i+1))
+func TestTraversalLifetimeAndTokens(t *testing.T) {
+	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
+	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
+	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4", "gG7")
+	h.connectCookie()
+	watchlist := []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST}
+
+	page := func(token string) *pluginv1.WatchSyncListRemoteStateResponse {
+		t.Helper()
+		resp, err := h.p.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+			Context: h.authContext(), StateKinds: watchlist, PageToken: token,
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
+		return resp
 	}
-	second := store.nextToken(snap)
-	if _, ok := store.resume(first, "samplemember", letterboxd.ListWatchlist); ok {
-		t.Fatal("a replayed token was accepted")
+
+	first := page("")
+	if first.GetFault() != nil || first.GetNextPageToken() == "" {
+		t.Fatalf("first page = %v; want a page token", first)
 	}
-	now = now.Add(31 * time.Minute)
-	if _, ok := store.resume(second, "samplemember", letterboxd.ListWatchlist); ok {
-		t.Fatal("an unused snapshot outlived its lifetime")
+	token := first.GetNextPageToken()
+
+	// Stay alive across 60 minutes of active paging (20 minutes per step).
+	for i := 0; i < 3; i++ {
+		clock.mu.Lock()
+		clock.t = clock.t.Add(20 * time.Minute)
+		clock.mu.Unlock()
+		resp := page(token)
+		if resp.GetFault() != nil || resp.GetNextPageToken() == "" {
+			t.Fatalf("step %d after %d minutes = %v; want active traversal to continue", i+1, 20*(i+1), resp)
+		}
+		// A replayed token from the previous step is rejected.
+		if replay := page(token); replay.GetFault() == nil || len(replay.GetItems()) != 0 {
+			t.Fatalf("replayed token was accepted: %v", replay)
+		}
+		token = resp.GetNextPageToken()
+	}
+
+	// An idle traversal expires after 30 minutes.
+	clock.mu.Lock()
+	clock.t = clock.t.Add(31 * time.Minute)
+	clock.mu.Unlock()
+	if expired := page(token); expired.GetFault() == nil || len(expired.GetItems()) != 0 {
+		t.Fatalf("expired traversal was accepted: %v", expired)
 	}
 }
 

@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -201,9 +203,22 @@ func TestDiaryStartSurvivesRestartAndIsPerAccount(t *testing.T) {
 		t.Fatalf("a play after the first start = %v, want APPLIED (the start must not move)", got)
 	}
 
-	start, err := restarted.accounts.diaryStart(context.Background(), "someoneelse")
-	if err != nil || !start.Equal(later.Truncate(time.Second)) {
-		t.Fatalf("another account's start = %v (%v), want its own first use", start, err)
+	// A second account gets its own first-use start at later (+48h), so a play
+	// more than diaryGrace before later is skipped even though it is after the
+	// first account's start.
+	otherCtx := &pluginv1.WatchSyncAuthenticatedContext{
+		Credentials: &pluginv1.WatchSyncCredentials{
+			AccessToken:      "other-cookie",
+			SecretAttributes: map[string]string{attrUsername: "someoneelse"},
+		},
+		ConnectionSettings: map[string]string{SettingLogPlays: "true"},
+	}
+	otherResp, err := restarted.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{
+		Context: otherCtx,
+		Events:  []*pluginv1.WatchSyncEvent{playEvent("other-old", map[string]string{"tmdb": "5550003"}, later.Add(-diaryGrace-time.Second))},
+	})
+	if err != nil || otherResp.GetFault() != nil || statuses(otherResp)["other-old"] != statusNoChange {
+		t.Fatalf("another account's old play = %v (%v), want NO_CHANGE from its own later start", otherResp, err)
 	}
 }
 
@@ -399,24 +414,73 @@ func TestRewatchCheckFailures(t *testing.T) {
 }
 
 // A film cached by an older plugin version has no UID; its page is read once
-// for it, and the UID is cached.
+// for it, and the UID is persisted so later plays and restarts reuse it.
 func TestRewatchCheckFillsAMissingUID(t *testing.T) {
 	h := newDiaryHarness(t)
 	h.site.SetDiary(fakesite.DiaryEntry{LID: "bB2", Date: "2024-05-01"})
 	h.connectCookie()
-	h.p.loadCache(context.Background())
-	h.p.cache.put(cachedFilm{LID: "bB2", Slug: "northern-lights-2021", Title: "Northern Lights", Year: 2021,
-		TMDBID: "5550002", TMDBType: "movie", CheckedAt: diaryNow.Unix()})
+	raw, err := json.Marshal(shardFile{
+		Version: cacheSchemaVersion,
+		Films: map[string]cachedFilm{
+			"bB2": {LID: "bB2", Slug: "northern-lights-2021", Title: "Northern Lights", Year: 2021,
+				TMDBID: "5550002", TMDBType: "movie", CheckedAt: diaryNow.Unix()},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.Write(context.Background(), fmt.Sprintf(cacheShardKeyFmt, shardOf("bB2")), raw); err != nil {
+		t.Fatal(err)
+	}
 	at := diaryNow.Add(time.Hour)
 	h.apply(playEvent("old-cache", map[string]string{"tmdb": "5550002"}, at))
 	if entry, ok := entryOn(h.site.Diary(), "bB2", "2026-11-16"); !ok || !entry.Rewatch {
 		t.Fatalf("entry %+v (found %v), want a rewatch", entry, ok)
 	}
-	if film, ok := h.p.cache.byLIDFresh("bB2"); !ok || film.UID == "" {
-		t.Fatalf("cached film = %+v, want its UID", film)
-	}
+	// Restarting from host state must keep the backfilled UID without re-reading the film page.
+	h.p = New(Options{BaseURL: h.site.URL, Store: h.store, Location: stockholm, Now: func() time.Time { return diaryNow }})
 	h.apply(playEvent("cached", map[string]string{"tmdb": "5550002"}, at.Add(48*time.Hour)))
+	if entry, ok := entryOn(h.site.Diary(), "bB2", "2026-11-18"); !ok || !entry.Rewatch {
+		t.Fatalf("second entry %+v (found %v), want a rewatch", entry, ok)
+	}
 	if n := h.site.CountRequests("GET /film/northern-lights-2021/"); n != 1 {
 		t.Fatalf("film page read %d times, want once", n)
+	}
+}
+
+// Entries older than the window are dropped on the next write, and an account
+// keeps at most maxLoggedEntries, so the stored state stays small.
+func TestDiaryExporterPrunesLoggedEntries(t *testing.T) {
+	clock := newManualClock(time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC))
+	store := newMemStore()
+	exporter := newDiaryExporter(store, nil, time.UTC, clock.Now, nil)
+	ctx := t.Context()
+
+	if err := exporter.addEntry(ctx, "Sample", loggedEntry{LID: "old", ID: "e-old", Logged: clock.Now().Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Add(diaryEntryWindow + time.Second)
+	for i := range maxLoggedEntries + 5 {
+		entry := loggedEntry{LID: fmt.Sprintf("f%d", i), ID: fmt.Sprintf("e%d", i), Logged: clock.Now().Unix()}
+		if err := exporter.addEntry(ctx, "sample", entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var stored map[string]accountState
+	if err := json.Unmarshal(store.values[accountsKey], &stored); err != nil {
+		t.Fatal(err)
+	}
+	entries := stored["sample"].Entries
+	if len(entries) != maxLoggedEntries {
+		t.Fatalf("stored %d entries, want %d", len(entries), maxLoggedEntries)
+	}
+	for _, e := range entries {
+		if e.LID == "old" || e.ID == "e0" {
+			t.Fatalf("kept %+v, want the expired and the oldest entries dropped", e)
+		}
+	}
+	if _, found, err := exporter.newestEntry(ctx, "SAMPLE", fmt.Sprintf("f%d", maxLoggedEntries+4)); err != nil || !found {
+		t.Fatalf("newest entry not found (%v)", err)
 	}
 }

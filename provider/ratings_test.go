@@ -289,3 +289,25 @@ func TestSetRatingWithFrontPageChallenged(t *testing.T) {
 		t.Fatalf("Letterboxd holds %d, want 9", got)
 	}
 }
+
+// A known letterboxd:<lid> key still keeps its cached slug past the 180-day
+// refresh TTL, so writes keep using the film page for CSRF instead of falling
+// back to the Cloudflare-challenged front page.
+func TestKnownKeyKeepsSlugPastCacheTTL(t *testing.T) {
+	clock := newManualClock(time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC))
+	h := newHarness(t, func(o *Options) { o.Now = clock.Now })
+	h.site.SetWatchlist("aA1")
+	h.connectCookie()
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
+	}
+	clock.Add(200 * 24 * time.Hour)
+	h.site.Challenge("/", true)
+	resp := h.apply(ratingEvent("stale-key", opSetRating, "letterboxd:aA1", nil, 8))
+	if resp.GetFault() != nil || resp.GetResults()[0].GetStatus() != statusApplied {
+		t.Fatalf("rating past cache TTL = %v, want APPLIED", resp)
+	}
+	if got := h.site.Ratings()["aA1"]; got != 8 {
+		t.Fatalf("Letterboxd holds %d, want 8", got)
+	}
+}

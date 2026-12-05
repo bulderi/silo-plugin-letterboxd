@@ -73,13 +73,13 @@ type readPlan struct {
 }
 
 // planRead decides from the host's cursor whether a read can stop early.
-func (p *Provider) planRead(kind letterboxd.ListKind, rawCursor string) readPlan {
+func planRead(kind letterboxd.ListKind, rawCursor string, now time.Time) readPlan {
 	previous, ok := parseCursor(rawCursor)
 	if !ok || kind == letterboxd.ListWatchlist {
 		return readPlan{}
 	}
 	plan := readPlan{previous: previous}
-	age := p.now().Sub(time.Unix(previous.Full, 0))
+	age := now.Sub(time.Unix(previous.Full, 0))
 	switch kind {
 	case letterboxd.ListRatings:
 		if age >= fullRatingsEvery || len(previous.Head) == 0 {
@@ -117,12 +117,12 @@ func (p *Provider) planRead(kind letterboxd.ListKind, rawCursor string) readPlan
 
 // nextCursor is the cursor a finished ratings or diary read hands back.
 // films is the read in the site's order, before diary entries are combined.
-func (p *Provider) nextCursor(snap *snapshot, films []letterboxd.Poster) string {
-	next := snap.plan.previous
-	if !snap.plan.incremental {
-		next.Full = p.now().Unix()
+func nextCursor(kind letterboxd.ListKind, plan readPlan, films []letterboxd.Poster, now time.Time) string {
+	next := plan.previous
+	if !plan.incremental {
+		next.Full = now.Unix()
 	}
-	switch snap.kind {
+	switch kind {
 	case letterboxd.ListRatings:
 		next.Head = nil
 		for i := 0; i < len(films) && i < ratingsHeadSize; i++ {

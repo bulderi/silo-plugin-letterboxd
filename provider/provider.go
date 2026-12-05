@@ -14,7 +14,6 @@ import (
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/hashicorp/go-hclog"
 	"google.golang.org/protobuf/types/known/durationpb"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/bulderi/silo-plugin-letterboxd/letterboxd"
 )
@@ -68,13 +67,9 @@ type Provider struct {
 	pageBudget time.Duration
 	logger     hclog.Logger
 	now        func() time.Time
-	cache      *filmCache
-	snapshots  *snapshotStore
-	// accounts is what the plugin keeps per Letterboxd account.
-	accounts *accountStore
-	// watchlists are each account's last full watchlist read.
-	watchlists *watchlistStore
-	location   *time.Location
+	films      *filmCatalog
+	traversals *listTraversals
+	diary      *diaryExporter
 }
 
 // New creates a Provider.
@@ -95,17 +90,16 @@ func New(opts Options) *Provider {
 	if location == nil {
 		location = time.Local
 	}
+	films := newFilmCatalog(opts.Store, now, logger)
 	return &Provider{
-		location:   location,
-		accounts:   newAccountStore(opts.Store, now),
-		watchlists: newWatchlistStore(opts.Store, now),
 		baseURL:    opts.BaseURL,
 		throttle:   opts.Throttle,
 		pageBudget: budget,
 		logger:     logger,
 		now:        now,
-		cache:      newFilmCache(opts.Store, now),
-		snapshots:  newSnapshotStore(30*time.Minute, now),
+		films:      films,
+		traversals: newListTraversals(30*time.Minute, opts.Store, films, location, now, logger),
+		diary:      newDiaryExporter(opts.Store, films, location, now, logger),
 	}
 }
 
@@ -248,240 +242,79 @@ func (s *session) updated() *pluginv1.WatchSyncCredentials {
 	return creds.proto()
 }
 
-// ListRemoteState returns the watchlist or the rated films as one complete
-// snapshot; the watchlist comes newest first. Reading the pages and looking up
-// the films both spend a page budget, so a large or uncached list spreads over
-// several host pages.
+// write sends one write for a film. A refusal can be about this film or a dead
+// cookie; the plugin cannot sign in to tell the two apart, so ApplyEvents
+// verifies the cookie afterwards via verifyWritable.
+func (s *session) write(fn func() error) error {
+	err := fn()
+	if errors.Is(err, letterboxd.ErrSignedOut) {
+		return s.noteRefused()
+	}
+	return err
+}
+
+// noteRefused marks the session as having seen a refusal that may indicate a
+// dead cookie and returns errWriteRefused.
+func (s *session) noteRefused() error {
+	s.refused = true
+	return errWriteRefused
+}
+
+// verifyWritable checks whether a refused session still accepts writes. Only a
+// confirmed dead cookie fails the connection; if the check itself fails, the
+// refused films are simply retried.
+func (s *session) verifyWritable(ctx context.Context, logger hclog.Logger) *pluginv1.WatchSyncFault {
+	if !s.refused {
+		return nil
+	}
+	alive, err := s.client.SessionCanWrite(ctx)
+	if err != nil {
+		logger.Warn("letterboxd cookie check failed", "error", err)
+		return nil
+	}
+	if !alive {
+		logger.Warn("letterboxd no longer accepts the cookie", "username", s.creds.username)
+		return faultFor(errCookieInvalid)
+	}
+	return nil
+}
+
+// ListRemoteState returns the watchlist, ratings, or diary over one or more
+// budgeted host pages.
 func (p *Provider) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncListRemoteStateRequest) (*pluginv1.WatchSyncListRemoteStateResponse, error) {
 	kind, ok := listKind(req.GetStateKinds())
 	if !ok {
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST,
 			"Letterboxd sync provides the watchlist, ratings, and diary, one at a time.")}, nil
 	}
-	noun := kind.String()
 	sess, fault := p.openSession(req.GetContext())
 	if fault != nil {
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: fault}, nil
 	}
-	p.loadCache(ctx)
-	deadline := p.pageDeadline(ctx, p.now())
-	username := sess.creds.username
 
-	var snap *snapshot
-	if token := strings.TrimSpace(req.GetPageToken()); token == "" {
-		var err error
-		if snap, err = p.snapshots.start(username, kind); err != nil {
-			return &pluginv1.WatchSyncListRemoteStateResponse{Fault: faultFor(err)}, nil
-		}
-		snap.plan = p.planRead(kind, req.GetCursor())
-		if snap.plan.stop != nil {
-			snap.reader.StopWhen(snap.plan.stop)
-		}
-	} else {
-		var ok bool
-		if snap, ok = p.snapshots.resume(token, username, kind); !ok {
-			return &pluginv1.WatchSyncListRemoteStateResponse{Fault: newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
-				"The Letterboxd "+noun+" read expired before Silo finished it; the next sync starts over.")}, nil
-		}
-	}
-	fail := func(err error, what string) (*pluginv1.WatchSyncListRemoteStateResponse, error) {
-		p.flushCache(ctx)
-		p.snapshots.drop(snap.id)
-		p.logger.Warn("letterboxd "+what+" failed", "username", username, "error", err)
-		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: faultFor(err), UpdatedCredentials: sess.updated()}, nil
-	}
-
-	// Each call makes progress by at least one page or one film lookup.
-	worked := false
-	for !snap.pagesDone() {
-		if worked && !p.now().Before(deadline) {
-			break
-		}
-		if err := readListPage(ctx, sess, snap.reader); err != nil {
-			return fail(err, noun+" read")
-		}
-		worked = true
-		if kind == letterboxd.ListWatchlist && snap.reader.PagesRead() == 1 && !snap.reader.Done() {
-			if films, ok := p.watchlists.unchanged(ctx, username, snap.reader.FirstPage(), snap.reader.Total()); ok {
-				snap.films, snap.readAt = films, p.now()
-				p.logger.Info("letterboxd watchlist unchanged; serving the last full read", "username", username, "films", len(films))
-			}
-		}
-	}
-	if snap.pagesDone() && snap.films == nil {
-		films, err := snap.reader.Films()
-		if err != nil {
-			return fail(err, noun+" read")
-		}
-		snap.films = append(make([]letterboxd.Poster, 0, len(films)), films...)
-		snap.readAt = p.now()
-		if kind != letterboxd.ListWatchlist {
-			snap.cursor = p.nextCursor(snap, films)
-		}
-		if kind == letterboxd.ListDiary {
-			snap.films, snap.plays = aggregateDiary(films)
-		}
-		if kind == letterboxd.ListWatchlist {
-			if err := p.watchlists.save(ctx, username, films, len(snap.reader.FirstPage()), snap.reader.Total()); err != nil {
-				p.logger.Warn("letterboxd watchlist snapshot not saved; the next read loads every page", "error", err)
-			}
-		}
-		p.logger.Info("letterboxd "+noun+" read", "username", username, "incremental", snap.plan.incremental,
-			"films", len(films), "pages", snap.reader.PagesRead())
-	}
-
-	var items []*pluginv1.WatchSyncRemoteState
-	warnings := pageWarnings{kind: kind}
-	for snap.films != nil && snap.offset < len(snap.films) {
-		poster := snap.films[snap.offset]
-		film, cached := p.cache.byLIDFresh(poster.LID)
-		if !cached {
-			// Only network work spends the page budget.
-			if worked && !p.now().Before(deadline) {
-				break
-			}
-			var stale bool
-			var err error
-			film, stale, err = p.fetchPoster(ctx, sess, poster)
-			if errors.Is(err, errFilmPageMissing) && (kind == letterboxd.ListDiary || snap.plan.incremental) {
-				// A diary read, or a ratings read that stopped early, is not
-				// a snapshot, so a film left out is only not imported this
-				// time. A full ratings read still fails, since Silo would read
-				// the film as unrated.
-				warnings.missing = append(warnings.missing, poster.Name)
-				snap.offset++
-				worked = true
-				continue
-			}
-			if err != nil {
-				return fail(err, "film lookup "+poster.Slug)
-			}
-			if stale {
-				warnings.stale = append(warnings.stale, poster.Name)
-			}
-			worked = true
-		}
-		switch {
-		case film.isMovie() && kind == letterboxd.ListDiary:
-			if day, ok := p.diaryDay(poster.WatchedOn); ok {
-				items = append(items, watchedState(film, day, snap.plays[poster.LID]))
-			}
-		case film.isMovie():
-			items = append(items, remoteState(film, kind, poster.Rating, snap.readAt))
-		case film.TMDBType == "tv":
-			warnings.tv = append(warnings.tv, poster.Name)
-		default:
-			warnings.unlinked = append(warnings.unlinked, poster.Name)
-		}
-		snap.offset++
-	}
-	p.flushCache(ctx)
-
-	resp := &pluginv1.WatchSyncListRemoteStateResponse{
-		Items: items,
-		// The diary is history: a play missing from a read is not a removal,
-		// and Silo never removes plays on import. A ratings read that stopped
-		// early is not the whole list.
-		CompleteSnapshot:   kind == letterboxd.ListWatchlist || (kind == letterboxd.ListRatings && !snap.plan.incremental),
-		UpdatedCredentials: sess.updated(),
-		Warnings:           warnings.list(),
-	}
-	if snap.finished() {
-		p.snapshots.drop(snap.id)
-		resp.NextCursor = snap.cursor
-	} else {
-		resp.NextPageToken = p.snapshots.nextToken(snap)
-	}
-	return resp, nil
-}
-
-// readListPage reads the next list page with the member's session, so private
-// watchlists work too. A public list reads fine without a session; a private
-// one answers 403 on its first page once the cookie is dead.
-func readListPage(ctx context.Context, sess *session, reader *letterboxd.ListReader) error {
-	err := reader.ReadPage(ctx, sess.client)
-	if errors.Is(err, letterboxd.ErrForbidden) && reader.PagesRead() == 0 {
-		return errCookieInvalid
-	}
-	return err
-}
-
-// errFilmPageMissing is a listed film whose page answers 404. Leaving the film
-// out of a complete snapshot would make Silo remove it, so the read fails
-// instead, unless an older lookup of the film is cached.
-var errFilmPageMissing = errors.New("a listed film's page was not found")
-
-// fetchPoster reads a listed film's external ids from its film page and
-// caches them. stale reports that the page was gone and an older lookup was
-// used instead.
-func (p *Provider) fetchPoster(ctx context.Context, sess *session, poster letterboxd.Poster) (film cachedFilm, stale bool, err error) {
-	page, err := sess.client.Film(ctx, poster.Slug)
-	if errors.Is(err, letterboxd.ErrNotFound) {
-		if old, ok := p.cache.byLIDAny(poster.LID); ok {
-			return old, true, nil
-		}
-		return cachedFilm{}, false, fmt.Errorf("film %s: %w", poster.Slug, errFilmPageMissing)
+	step, err := p.traversals.step(ctx, traversalRequest{
+		username:  sess.creds.username,
+		kind:      kind,
+		pageToken: req.GetPageToken(),
+		cursor:    req.GetCursor(),
+		deadline:  p.pageDeadline(ctx, p.now()),
+		client:    sess.client,
+	})
+	if errors.Is(err, errTraversalExpired) {
+		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
+			"The Letterboxd "+kind.String()+" read expired before Silo finished it; the next sync starts over.")}, nil
 	}
 	if err != nil {
-		return cachedFilm{}, false, err
+		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: faultFor(err), UpdatedCredentials: sess.updated()}, nil
 	}
-	film = cachedFromPage(page, p.now())
-	film.LID = poster.LID
-	if film.UID == "" {
-		film.UID = poster.UID
-	}
-	if film.Title == "" {
-		film.Title, film.Year = letterboxd.TitleYear(poster.Name)
-	}
-	p.cache.put(film)
-	return film, false, nil
-}
-
-// remoteState is a film of a watchlist or ratings traversal. A rating comes
-// from the ratings page, which only lists films with one.
-//
-// A rating carries the time of the read as its rated_at. Letterboxd shows no
-// rating times, and Letterboxd is the member's source of truth: when Silo and
-// Letterboxd both changed a film's rating since they last agreed, Silo keeps
-// the newer one and, without a time, its own. On a first sync every differing
-// rating counts as changed on both sides, so Silo's ratings, for example ones
-// imported from another tracker, would overwrite the member's Letterboxd
-// ratings. With the read time, Letterboxd's wins such a conflict, while a
-// rating changed only in Silo still reaches Letterboxd.
-func remoteState(film cachedFilm, kind letterboxd.ListKind, rating int, readAt time.Time) *pluginv1.WatchSyncRemoteState {
-	state := filmState(film)
-	if kind == letterboxd.ListRatings {
-		state.Rating = &pluginv1.WatchSyncRemoteRatingState{Rating: int32(rating), RatedAt: timestamppb.New(readAt)}
-	} else {
-		state.Watchlist = &pluginv1.WatchSyncRemoteListState{}
-	}
-	return state
-}
-
-// watchedState is a film of a diary read: its entry count and newest date.
-func watchedState(film cachedFilm, day time.Time, plays int) *pluginv1.WatchSyncRemoteState {
-	state := filmState(film)
-	state.Watched = &pluginv1.WatchSyncRemoteWatchedState{PlayCount: int32(max(plays, 1)), LastWatchedAt: timestamppb.New(day)}
-	return state
-}
-
-func filmState(film cachedFilm) *pluginv1.WatchSyncRemoteState {
-	ids := map[string]string{}
-	if film.TMDBID != "" {
-		ids["tmdb"] = film.TMDBID
-	}
-	if film.IMDbID != "" {
-		ids["imdb"] = film.IMDbID
-	}
-	return &pluginv1.WatchSyncRemoteState{
-		ProviderItemKey: itemKeyPrefix + film.LID,
-		Media: &pluginv1.WatchSyncMedia{
-			MediaType:   pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE,
-			Title:       film.Title,
-			Year:        int32(film.Year),
-			ExternalIds: ids,
-		},
-	}
+	return &pluginv1.WatchSyncListRemoteStateResponse{
+		Items:              step.items,
+		CompleteSnapshot:   step.completeSnapshot,
+		NextPageToken:      step.nextPageToken,
+		NextCursor:         step.nextCursor,
+		UpdatedCredentials: sess.updated(),
+		Warnings:           step.warnings,
+	}, nil
 }
 
 // ApplyEvents changes the Letterboxd watchlist, ratings, and diary.
@@ -490,7 +323,8 @@ func (p *Provider) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApply
 	if fault != nil {
 		return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
 	}
-	p.loadCache(ctx)
+	p.films.load(ctx)
+	defer p.films.flush(ctx)
 	results := make([]*pluginv1.WatchSyncApplyResult, 0, len(req.GetEvents()))
 	var paused *pluginv1.WatchSyncFault
 	for _, event := range req.GetEvents() {
@@ -515,64 +349,74 @@ func (p *Provider) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApply
 		}
 		results = append(results, result)
 	}
-	p.flushCache(ctx)
-	if sess.refused && paused == nil {
-		// Only a confirmed dead cookie fails the connection; if the check itself
-		// fails, the refused films are simply retried.
-		alive, err := sess.client.SessionCanWrite(ctx)
-		if err != nil {
-			p.logger.Warn("letterboxd cookie check failed", "error", err)
-		} else if !alive {
-			p.logger.Warn("letterboxd no longer accepts the cookie", "username", sess.creds.username)
-			return &pluginv1.WatchSyncApplyEventsResponse{Fault: faultFor(errCookieInvalid), UpdatedCredentials: sess.updated()}, nil
+	if paused == nil {
+		if fault := sess.verifyWritable(ctx, p.logger); fault != nil {
+			return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault, UpdatedCredentials: sess.updated()}, nil
 		}
 	}
 	return &pluginv1.WatchSyncApplyEventsResponse{Results: results, UpdatedCredentials: sess.updated()}, nil
 }
 
-// applyOne handles one event.
+// applyOne handles one event through a single validation, target-resolution,
+// write, and result pipeline.
 func (p *Provider) applyOne(ctx context.Context, sess *session, event *pluginv1.WatchSyncEvent) *pluginv1.WatchSyncApplyResult {
-	var write func(target writeTarget) error
-	// ratingRemoval is a REMOVE_RATING, which must never be rejected: a film
-	// Letterboxd does not have, or lists as TV, has no rating to remove.
-	ratingRemoval := false
+	var (
+		// ratingRemoval is a REMOVE_RATING, which must never be rejected: a
+		// film Letterboxd does not have, or lists as TV, has no rating to
+		// remove.
+		ratingRemoval bool
+		precheck      func() *pluginv1.WatchSyncApplyResult
+		apply         func(target writeTarget) (applied bool, err error)
+	)
 	switch event.GetOperation() {
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_ADD_TO_WATCHLIST:
-		write = func(target writeTarget) error { return sess.client.SetInWatchlist(ctx, target.lid, target.slug, true) }
+		apply = func(target writeTarget) (bool, error) {
+			return true, sess.write(func() error { return sess.client.SetInWatchlist(ctx, target.lid, target.slug, true) })
+		}
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_FROM_WATCHLIST:
-		write = func(target writeTarget) error { return sess.client.SetInWatchlist(ctx, target.lid, target.slug, false) }
+		apply = func(target writeTarget) (bool, error) {
+			return true, sess.write(func() error { return sess.client.SetInWatchlist(ctx, target.lid, target.slug, false) })
+		}
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING:
 		rating := int(event.GetRating())
 		if rating < 1 || rating > 10 {
 			return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "A rating must be from 1 to 10.")
 		}
-		write = func(target writeTarget) error {
-			// The entry first: an entry's rating also becomes the film's.
-			if err := p.rateLoggedEntries(ctx, sess, target.lid, rating); err != nil {
-				return err
-			}
-			return sess.client.SetRating(ctx, target.lid, target.slug, rating)
-		}
+		apply = func(target writeTarget) (bool, error) { return true, p.applyRating(ctx, sess, target, rating) }
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING:
 		ratingRemoval = true
-		write = func(target writeTarget) error {
-			// The entry first, so no rated entry the plugin logged is left
-			// to hold the film's rating up.
-			if err := p.rateLoggedEntries(ctx, sess, target.lid, 0); err != nil {
-				return err
-			}
-			return sess.client.SetRating(ctx, target.lid, target.slug, 0)
-		}
+		apply = func(target writeTarget) (bool, error) { return true, p.applyRating(ctx, sess, target, 0) }
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
-		return p.applyWatched(ctx, sess, event)
+		precheck = func() *pluginv1.WatchSyncApplyResult {
+			if event.GetOccurredAt() == nil {
+				return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "The play has no time to date the diary entry with.")
+			}
+			eligible, err := p.diary.checkPlayEligible(ctx, sess, event.GetOccurredAt().AsTime())
+			if err != nil {
+				return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY,
+					newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY, "The plugin could not read its saved state; the play will be retried."))
+			}
+			if !eligible {
+				return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE, nil)
+			}
+			return nil
+		}
+		apply = func(target writeTarget) (bool, error) {
+			return p.diary.logPlay(ctx, sess, target, event.GetOccurredAt().AsTime())
+		}
 	default:
 		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "Letterboxd sync handles the watchlist, ratings, and diary.")
 	}
 	if event.GetMedia().GetMediaType() != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE {
 		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "Letterboxd sync handles movies only.")
 	}
+	if precheck != nil {
+		if res := precheck(); res != nil {
+			return res
+		}
+	}
 
-	target, err := p.targetForEvent(ctx, sess, event)
+	target, err := p.films.resolveTarget(ctx, sess.client, event.GetProviderItemKey(), event.GetMedia().GetExternalIds())
 	if err == nil && target.tv {
 		if ratingRemoval {
 			return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE, nil)
@@ -580,9 +424,22 @@ func (p *Provider) applyOne(ctx context.Context, sess *session, event *pluginv1.
 		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "Letterboxd lists this title as TV, not a movie.")
 	}
 	if err == nil {
-		err = writeFilm(sess, func() error { return write(target) })
+		var applied bool
+		applied, err = apply(target)
+		if err == nil && !applied {
+			return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE, nil)
+		}
 	}
 	return p.writeResult(event, target, err, ratingRemoval)
+}
+
+// applyRating updates any recent plain diary entry logged by the plugin first,
+// then sets or clears the film's rating on Letterboxd.
+func (p *Provider) applyRating(ctx context.Context, sess *session, target writeTarget, rating int) error {
+	if err := p.diary.syncRating(ctx, sess, target.lid, rating); err != nil {
+		return err
+	}
+	return sess.write(func() error { return sess.client.SetRating(ctx, target.lid, target.slug, rating) })
 }
 
 // writeResult maps the outcome of a write to the event's result.
@@ -614,67 +471,6 @@ var (
 	errCookieNotOwner = errors.New("the cookie is not signed in as this username")
 )
 
-// writeFilm sends one write for a film. A refusal can be about this film or
-// a dead cookie; the plugin cannot sign in to tell the two apart, so
-// ApplyEvents checks the cookie afterwards.
-func writeFilm(sess *session, write func() error) error {
-	err := write()
-	if errors.Is(err, letterboxd.ErrSignedOut) {
-		sess.refused = true
-		return errWriteRefused
-	}
-	return err
-}
-
-// writeTarget is the Letterboxd film an event changes.
-type writeTarget struct {
-	lid  string
-	uid  string // optional; the diary's rewatch check needs it
-	slug string // optional; used as the Referer
-	tv   bool   // Letterboxd maps the title to a TMDB TV entry
-}
-
-// targetForEvent finds the Letterboxd film for a Silo item: by the key a
-// previous read returned, else by TMDB id, else by IMDb id.
-func (p *Provider) targetForEvent(ctx context.Context, sess *session, event *pluginv1.WatchSyncEvent) (writeTarget, error) {
-	if lid, ok := strings.CutPrefix(event.GetProviderItemKey(), itemKeyPrefix); ok && letterboxd.ValidLID(lid) {
-		// Keys come from our own reads, which only return movies, so the LID
-		// alone is enough to write.
-		target := writeTarget{lid: lid}
-		if film, ok := p.cache.byLIDFresh(lid); ok {
-			target.slug, target.uid = film.Slug, film.UID
-		}
-		return target, nil
-	}
-	ids := event.GetMedia().GetExternalIds()
-	lookups := []struct{ namespace, id string }{{"tmdb", ids["tmdb"]}, {"imdb", ids["imdb"]}}
-	for _, lookup := range lookups {
-		id := strings.TrimSpace(lookup.id)
-		if id == "" {
-			continue
-		}
-		film, ok := p.cache.byExternal(lookup.namespace, id)
-		if !ok {
-			page, err := sess.client.FilmByExternalID(ctx, lookup.namespace, id)
-			if errors.Is(err, letterboxd.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return writeTarget{}, err
-			}
-			film = cachedFromPage(page, p.now())
-			p.cache.put(film)
-		}
-		// Letterboxd redirecting a TMDB id to a film with another TMDB id
-		// means it is not this movie.
-		if lookup.namespace == "tmdb" && film.TMDBID != "" && film.TMDBID != id {
-			continue
-		}
-		return writeTarget{lid: film.LID, uid: film.UID, slug: film.Slug, tv: film.TMDBType == "tv"}, nil
-	}
-	return writeTarget{}, letterboxd.ErrNotFound
-}
-
 // callNearlySpent reports whether less than deadlineHeadroom is left before
 // the host's deadline for this call, too little to start another change.
 func (p *Provider) callNearlySpent(ctx context.Context) bool {
@@ -690,21 +486,6 @@ func (p *Provider) pageDeadline(ctx context.Context, started time.Time) time.Tim
 		}
 	}
 	return deadline
-}
-
-func (p *Provider) loadCache(ctx context.Context) {
-	if err := p.cache.load(ctx); err != nil {
-		p.logger.Warn("letterboxd film cache unavailable; continuing without it", "error", err)
-	}
-}
-
-func (p *Provider) flushCache(ctx context.Context) {
-	// The RPC context may be nearly spent; the write is small.
-	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if err := p.cache.flush(flushCtx); err != nil {
-		p.logger.Warn("letterboxd film cache write failed", "error", err)
-	}
 }
 
 // listKind is the one list a ListRemoteState request asks for.

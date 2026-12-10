@@ -343,7 +343,7 @@ func (c *Client) ReadList(ctx context.Context, kind ListKind, username string) (
 	}
 	reader := NewListReader(kind, username)
 	for !reader.Done() {
-		if err := reader.ReadPage(ctx, c); err != nil {
+		if _, err := reader.ReadPage(ctx, c); err != nil {
 			return nil, err
 		}
 	}

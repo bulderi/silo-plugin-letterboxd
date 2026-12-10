@@ -13,10 +13,13 @@ import (
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/hashicorp/go-hclog"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/bulderi/silo-plugin-letterboxd/letterboxd"
 )
+
+// maxWarningBytes keeps each note under the host's 300-byte limit per page
+// warning, so the host never cuts one off mid-title.
+const maxWarningBytes = 280
 
 // errTraversalExpired reports a page token that is malformed, stale, in use,
 // expired, or bound to another account or list kind.
@@ -42,8 +45,7 @@ type traversalResult struct {
 }
 
 // listTraversals owns active multi-page remote-list reads, page-token
-// checkout, per-kind read policies (watchlist shortcut, ratings/diary cursors,
-// diary aggregation), and complete-snapshot safety.
+// checkout, per-kind read policies, and complete-snapshot safety.
 type listTraversals struct {
 	ttl        time.Duration
 	now        func() time.Time
@@ -84,28 +86,19 @@ type listTraversal struct {
 	username  string
 	kind      letterboxd.ListKind
 	reader    *letterboxd.ListReader
-	plan      readPlan
+	policy    listPolicy
 	pagesDone bool
 	films     []letterboxd.Poster
-	plays     map[string]int
 	offset    int
 	cursor    string
 	// readAt is when every list page had been read; ratings report it as
-	// their time (see remoteState).
+	// their time.
 	readAt time.Time
 	// seq is the page number the next token must carry, so a replayed or
 	// stale token is refused.
 	seq     int
 	inUse   bool
 	touched time.Time
-}
-
-// completeSnapshot is the single source of truth for whether a missing film
-// would be interpreted by Silo as a removal. Watchlist reads and full ratings
-// reads are complete snapshots; incremental ratings reads and diary history
-// reads are not.
-func (tr *listTraversal) completeSnapshot() bool {
-	return tr.kind == letterboxd.ListWatchlist || (tr.kind == letterboxd.ListRatings && !tr.plan.incremental)
 }
 
 func (tr *listTraversal) finished() bool {
@@ -140,16 +133,16 @@ func (t *listTraversals) step(ctx context.Context, req traversalRequest) (traver
 		if worked && !t.now().Before(req.deadline) {
 			break
 		}
-		if err := readListPage(ctx, req.client, tr.reader); err != nil {
+		page, err := readListPage(ctx, req.client, tr.reader, tr.policy)
+		if err != nil {
 			return fail(err, noun+" read")
 		}
 		worked = true
-		if tr.kind == letterboxd.ListWatchlist && tr.reader.PagesRead() == 1 && !tr.reader.Done() {
-			if films, ok := t.watchlists.unchanged(ctx, req.username, tr.reader.FirstPage(), tr.reader.Total()); ok {
+		if tr.reader.PagesRead() == 1 {
+			if films, ok := tr.policy.afterFirstPage(ctx, page, tr.reader.Done()); ok {
 				tr.films = films
 				tr.readAt = t.now()
 				tr.pagesDone = true
-				t.logger.Info("letterboxd watchlist unchanged; serving the last full read", "username", req.username, "films", len(films))
 				break
 			}
 		}
@@ -161,7 +154,8 @@ func (t *listTraversals) step(ctx context.Context, req traversalRequest) (traver
 	}
 
 	var items []*pluginv1.WatchSyncRemoteState
-	warnings := pageWarnings{kind: tr.kind}
+	warnings := pageWarnings{labels: tr.policy.warnings()}
+	complete := tr.policy.completeSnapshot()
 	for tr.pagesDone && tr.offset < len(tr.films) {
 		poster := tr.films[tr.offset]
 		// Only network work spends the page budget.
@@ -169,7 +163,7 @@ func (t *listTraversals) step(ctx context.Context, req traversalRequest) (traver
 		if status == posterBudgetExceeded {
 			break
 		}
-		if errors.Is(err, errFilmPageMissing) && !tr.completeSnapshot() {
+		if errors.Is(err, errFilmPageMissing) && !complete {
 			// Non-snapshot reads (diary, incremental ratings) can skip a
 			// film whose page is gone; complete snapshots must fail so
 			// Silo does not treat the film as removed or unrated.
@@ -189,12 +183,8 @@ func (t *listTraversals) step(ctx context.Context, req traversalRequest) (traver
 		}
 		switch film.kind() {
 		case filmKindMovie:
-			if tr.kind == letterboxd.ListDiary {
-				if day, ok := t.diaryDay(poster.WatchedOn); ok {
-					items = append(items, watchedState(film, day, tr.plays[poster.LID]))
-				}
-			} else {
-				items = append(items, remoteState(film, tr.kind, poster.Rating, tr.readAt))
+			if state, ok := tr.policy.remoteState(film, poster, tr.readAt); ok {
+				items = append(items, state)
 			}
 		case filmKindTV:
 			warnings.tv = append(warnings.tv, poster.Name)
@@ -206,7 +196,7 @@ func (t *listTraversals) step(ctx context.Context, req traversalRequest) (traver
 
 	result := traversalResult{
 		items:            items,
-		completeSnapshot: tr.completeSnapshot(),
+		completeSnapshot: complete,
 		warnings:         warnings.list(),
 	}
 	if tr.finished() {
@@ -223,21 +213,10 @@ func (t *listTraversals) finalizePages(ctx context.Context, tr *listTraversal) e
 	if err != nil {
 		return err
 	}
-	tr.films = append(make([]letterboxd.Poster, 0, len(films)), films...)
 	tr.readAt = t.now()
+	tr.films, tr.cursor = tr.policy.finalize(ctx, films, tr.readAt)
 	tr.pagesDone = true
-	if tr.kind != letterboxd.ListWatchlist {
-		tr.cursor = nextCursor(tr.kind, tr.plan, films, t.now())
-	}
-	if tr.kind == letterboxd.ListDiary {
-		tr.films, tr.plays = aggregateDiary(films)
-	}
-	if tr.kind == letterboxd.ListWatchlist {
-		if err := t.watchlists.save(ctx, tr.username, films, len(tr.reader.FirstPage()), tr.reader.Total()); err != nil {
-			t.logger.Warn("letterboxd watchlist snapshot not saved; the next read loads every page", "error", err)
-		}
-	}
-	t.logger.Info("letterboxd "+tr.kind.String()+" read", "username", tr.username, "incremental", tr.plan.incremental,
+	t.logger.Info("letterboxd "+tr.kind.String()+" read", "username", tr.username, "incremental", tr.policy.incremental(),
 		"films", len(films), "pages", tr.reader.PagesRead())
 	return nil
 }
@@ -258,19 +237,20 @@ func (t *listTraversals) start(username string, kind letterboxd.ListKind, rawCur
 	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, err
 	}
-	plan := planRead(kind, rawCursor, t.now())
+	now := t.now()
+	policy := t.newPolicy(kind, username, rawCursor, now)
 	reader := letterboxd.NewListReader(kind, username)
-	if plan.stop != nil {
-		reader.StopWhen(plan.stop)
+	if stop := policy.stopFn(); stop != nil {
+		reader.StopWhen(stop)
 	}
 	tr := &listTraversal{
 		id:       hex.EncodeToString(raw[:]),
 		username: username,
 		kind:     kind,
 		reader:   reader,
-		plan:     plan,
+		policy:   policy,
 		inUse:    true,
-		touched:  t.now(),
+		touched:  now,
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -340,71 +320,13 @@ func parsePageToken(token string) (id string, seq int, err error) {
 
 // readListPage reads the next list page with the member's session, so private
 // watchlists work too. A public list reads fine without a session; a private
-// one answers 403 on its first page once the cookie is dead.
-func readListPage(ctx context.Context, client *letterboxd.Client, reader *letterboxd.ListReader) error {
-	err := reader.ReadPage(ctx, client)
-	if errors.Is(err, letterboxd.ErrForbidden) && reader.PagesRead() == 0 {
-		return errCookieInvalid
+// watchlist answers 403 once the cookie is dead, on any page.
+func readListPage(ctx context.Context, client *letterboxd.Client, reader *letterboxd.ListReader, policy listPolicy) (letterboxd.ListPage, error) {
+	page, err := reader.ReadPage(ctx, client)
+	if errors.Is(err, letterboxd.ErrForbidden) && policy.forbiddenMeansDeadCookie(reader.PagesRead()) {
+		return letterboxd.ListPage{}, errCookieInvalid
 	}
-	return err
-}
-
-// aggregateDiary turns diary entries into one entry per film, keeping the
-// newest date, and counts each film's entries. Silo imports the newest play
-// of a title, so one row per film carries everything it uses.
-func aggregateDiary(entries []letterboxd.Poster) ([]letterboxd.Poster, map[string]int) {
-	plays := map[string]int{}
-	index := map[string]int{}
-	var films []letterboxd.Poster
-	for _, entry := range entries {
-		plays[entry.LID]++
-		if i, ok := index[entry.LID]; ok {
-			if entry.WatchedOn > films[i].WatchedOn {
-				films[i] = entry
-			}
-			continue
-		}
-		index[entry.LID] = len(films)
-		films = append(films, entry)
-	}
-	return films, plays
-}
-
-// diaryDay is the start of a diary date in the plugin's time zone. A diary
-// entry has no time, and the start of the day is never later than a Silo play
-// on that date, so an entry the plugin logged for a Silo play reads back as no
-// newer than that play and does not become a second one.
-func (t *listTraversals) diaryDay(watchedOn string) (time.Time, bool) {
-	day, err := time.ParseInLocation("2006-01-02", watchedOn, t.location)
-	return day, err == nil
-}
-
-// remoteState is a film of a watchlist or ratings traversal. A rating comes
-// from the ratings page, which only lists films with one.
-//
-// A rating carries the time of the read as its rated_at. Letterboxd shows no
-// rating times, and Letterboxd is the member's source of truth: when Silo and
-// Letterboxd both changed a film's rating since they last agreed, Silo keeps
-// the newer one and, without a time, its own. On a first sync every differing
-// rating counts as changed on both sides, so Silo's ratings, for example ones
-// imported from another tracker, would overwrite the member's Letterboxd
-// ratings. With the read time, Letterboxd's wins such a conflict, while a
-// rating changed only in Silo still reaches Letterboxd.
-func remoteState(film cachedFilm, kind letterboxd.ListKind, rating int, readAt time.Time) *pluginv1.WatchSyncRemoteState {
-	state := filmState(film)
-	if kind == letterboxd.ListRatings {
-		state.Rating = &pluginv1.WatchSyncRemoteRatingState{Rating: int32(rating), RatedAt: timestamppb.New(readAt)}
-	} else {
-		state.Watchlist = &pluginv1.WatchSyncRemoteListState{}
-	}
-	return state
-}
-
-// watchedState is a film of a diary read: its entry count and newest date.
-func watchedState(film cachedFilm, day time.Time, plays int) *pluginv1.WatchSyncRemoteState {
-	state := filmState(film)
-	state.Watched = &pluginv1.WatchSyncRemoteWatchedState{PlayCount: int32(max(plays, 1)), LastWatchedAt: timestamppb.New(day)}
-	return state
+	return page, err
 }
 
 func filmState(film cachedFilm) *pluginv1.WatchSyncRemoteState {
@@ -424,4 +346,64 @@ func filmState(film cachedFilm) *pluginv1.WatchSyncRemoteState {
 			ExternalIds: ids,
 		},
 	}
+}
+
+// pageWarnings collects safe notes about list entries a ListRemoteState page
+// left out or served from older data. The host shows them with the sync run,
+// so someone can see why a Letterboxd entry did not reach Silo.
+type pageWarnings struct {
+	labels   warningLabels
+	tv       []string
+	unlinked []string
+	stale    []string
+	missing  []string
+}
+
+func (w *pageWarnings) list() []string {
+	var out []string
+	add := func(names []string, one, many string) {
+		if one == "" {
+			return
+		}
+		switch len(names) {
+		case 0:
+		case 1:
+			out = append(out, summarizeNames(one, names))
+		default:
+			out = append(out, summarizeNames(fmt.Sprintf(many, len(names)), names))
+		}
+	}
+	add(w.tv, w.labels.tvOne, w.labels.tvMany)
+	add(w.unlinked,
+		"Skipped 1 film that has no TMDB or IMDb link on Letterboxd",
+		"Skipped %d films that have no TMDB or IMDb link on Letterboxd")
+	add(w.stale,
+		"Used saved IDs for 1 film whose Letterboxd page was not found",
+		"Used saved IDs for %d films whose Letterboxd page was not found")
+	add(w.missing, w.labels.missingOne, w.labels.missingMany)
+	return out
+}
+
+// summarizeNames appends as many names as fit, then how many were left out.
+func summarizeNames(lead string, names []string) string {
+	var b strings.Builder
+	b.WriteString(lead)
+	for i, name := range names {
+		sep := ": "
+		if i > 0 {
+			sep = "; "
+		}
+		rest := len(names) - i
+		more := fmt.Sprintf("; and %d more", rest)
+		if b.Len()+len(sep)+len(name)+len(more) > maxWarningBytes {
+			if i == 0 {
+				more = fmt.Sprintf(": %d not listed", rest)
+			}
+			b.WriteString(more)
+			return b.String()
+		}
+		b.WriteString(sep)
+		b.WriteString(name)
+	}
+	return b.String()
 }

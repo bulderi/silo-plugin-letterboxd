@@ -35,7 +35,6 @@ type ListReader struct {
 	seenFilms map[string]bool
 	films     []Poster
 	total     int
-	firstPage []Poster
 	// stop ends the read early after a page it returns true for; stopped
 	// records that it did.
 	stop    func(ListPage) bool
@@ -58,37 +57,30 @@ func NewListReader(kind ListKind, username string) *ListReader {
 // read is not the whole list, so Films skips the entry-count check.
 func (r *ListReader) StopWhen(stop func(ListPage) bool) { r.stop = stop }
 
-// FirstPage is the films of the first page, once it is read.
-func (r *ListReader) FirstPage() []Poster { return r.firstPage }
-
-// Total is the entry count the first page reported, or -1.
-func (r *ListReader) Total() int { return r.total }
-
 // Done reports whether every page has been read.
 func (r *ListReader) Done() bool { return r.next == "" }
 
 // PagesRead is the number of pages read so far.
 func (r *ListReader) PagesRead() int { return r.pages }
 
-// ReadPage reads the next page. On error the reader is unchanged, so the same
-// page can be read again.
-func (r *ListReader) ReadPage(ctx context.Context, c *Client) error {
+// ReadPage reads and returns the next page. On error the reader is unchanged,
+// so the same page can be read again.
+func (r *ListReader) ReadPage(ctx context.Context, c *Client) (ListPage, error) {
 	if _, ok := lists[r.kind]; !ok {
-		return fmt.Errorf("%s: %w", r.kind, ErrUnexpectedPage)
+		return ListPage{}, fmt.Errorf("%s: %w", r.kind, ErrUnexpectedPage)
 	}
 	if r.Done() {
-		return nil
+		return ListPage{}, nil
 	}
 	if r.pages >= maxListPages || r.seenPaths[r.next] {
-		return errors.New("letterboxd list pagination did not end")
+		return ListPage{}, errors.New("letterboxd list pagination did not end")
 	}
 	page, err := c.readListPage(ctx, r.kind, r.next)
 	if err != nil {
-		return err
+		return ListPage{}, err
 	}
 	if r.pages == 0 {
 		r.total = page.Total
-		r.firstPage = page.Films
 	}
 	r.seenPaths[r.next] = true
 	r.pages++
@@ -108,7 +100,7 @@ func (r *ListReader) ReadPage(ctx context.Context, c *Client) error {
 		r.next = ""
 		r.stopped = true
 	}
-	return nil
+	return page, nil
 }
 
 // Films returns the whole list, in the site's order, once every page is read.

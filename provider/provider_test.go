@@ -404,6 +404,33 @@ func TestCookieExpiredOnPrivateRead(t *testing.T) {
 	}
 }
 
+// If a cookie expires between pages of a private watchlist traversal, the
+// resumed page's 403 still asks for a new cookie instead of reporting a
+// permission error.
+func TestCookieExpiredMidPrivateWatchlistRead(t *testing.T) {
+	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
+	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = time.Second })
+	h.site.SetPrivate(true)
+	h.site.SetPageSize(2)
+	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4")
+	h.connectCookie()
+
+	req := &pluginv1.WatchSyncListRemoteStateRequest{
+		Context:    h.authContext(),
+		StateKinds: []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST},
+	}
+	first, err := h.p.ListRemoteState(context.Background(), req)
+	if err != nil || first.GetFault() != nil || first.GetNextPageToken() == "" {
+		t.Fatalf("first page = %v, %v; want a page token", first, err)
+	}
+	h.site.ExpireSessions()
+	req.PageToken = first.GetNextPageToken()
+	second, err := h.p.ListRemoteState(context.Background(), req)
+	if err != nil || second.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL || len(second.GetItems()) != 0 {
+		t.Fatalf("second page = %v, %v; want INVALID_CREDENTIAL and no items", second, err)
+	}
+}
+
 func TestCookieExpiredOnPublicReadStillReads(t *testing.T) {
 	h := newHarness(t)
 	h.site.SetWatchlist("aA1")

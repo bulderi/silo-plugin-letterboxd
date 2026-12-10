@@ -450,37 +450,91 @@ func TestRewatchCheckFillsAMissingUID(t *testing.T) {
 
 // Entries older than the window are dropped on the next write, and an account
 // keeps at most maxLoggedEntries, so the stored state stays small.
-func TestDiaryExporterPrunesLoggedEntries(t *testing.T) {
-	clock := newManualClock(time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC))
-	store := newMemStore()
-	exporter := newDiaryExporter(store, nil, time.UTC, clock.Now, nil)
-	ctx := t.Context()
+func TestLoggedEntriesPruneByAgeAndCap(t *testing.T) {
+	clock := newManualClock(diaryNow)
+	h := newDiaryHarness(t, func(o *Options) { o.Now = clock.Now })
+	lids := manyFilms(h, maxLoggedEntries+6)
+	h.connectCookie()
 
-	if err := exporter.addEntry(ctx, "Sample", loggedEntry{LID: "old", ID: "e-old", Logged: clock.Now().Unix()}); err != nil {
-		t.Fatal(err)
+	// Log film 0, then advance past the entry window so later writes prune it.
+	resp := h.apply(playEvent("old", map[string]string{"tmdb": "770000"}, clock.Now().Add(time.Hour)))
+	if resp.GetFault() != nil || statuses(resp)["old"] != statusApplied {
+		t.Fatalf("old play = %v", resp)
 	}
 	clock.Add(diaryEntryWindow + time.Second)
-	for i := range maxLoggedEntries + 5 {
-		entry := loggedEntry{LID: fmt.Sprintf("f%d", i), ID: fmt.Sprintf("e%d", i), Logged: clock.Now().Unix()}
-		if err := exporter.addEntry(ctx, "sample", entry); err != nil {
-			t.Fatal(err)
+
+	events := make([]*pluginv1.WatchSyncEvent, 0, maxLoggedEntries+5)
+	for i := 1; i <= maxLoggedEntries+5; i++ {
+		events = append(events, playEvent(fmt.Sprintf("p%d", i), map[string]string{"tmdb": fmt.Sprintf("77%04d", i)}, clock.Now()))
+	}
+	resp = h.apply(events...)
+	if resp.GetFault() != nil {
+		t.Fatalf("bulk plays fault = %v", resp.GetFault())
+	}
+	for id, st := range statuses(resp) {
+		if st != statusApplied {
+			t.Fatalf("%s: %v, want APPLIED", id, st)
 		}
 	}
 
-	var stored map[string]accountState
-	if err := json.Unmarshal(store.values[accountsKey], &stored); err != nil {
-		t.Fatal(err)
+	// Rating the expired entry (0) and the oldest capped-out entry (1) leaves
+	// their diary entries untouched without fetching them; rating the newest
+	// entry updates its diary entry too.
+	beforeGets := h.site.CountRequests("GET /api/v0/log-entry/")
+	rate(t, h, "rate-old", lids[0], 7)
+	rate(t, h, "rate-capped", lids[1], 7)
+	if got := h.site.CountRequests("GET /api/v0/log-entry/") - beforeGets; got != 0 {
+		t.Fatalf("fetched %d pruned entries, want 0", got)
 	}
-	entries := stored["sample"].Entries
-	if len(entries) != maxLoggedEntries {
-		t.Fatalf("stored %d entries, want %d", len(entries), maxLoggedEntries)
-	}
-	for _, e := range entries {
-		if e.LID == "old" || e.ID == "e0" {
-			t.Fatalf("kept %+v, want the expired and the oldest entries dropped", e)
+	for _, idx := range []int{0, 1} {
+		for _, e := range h.site.Diary() {
+			if e.LID == lids[idx] && e.Rating != 0 {
+				t.Fatalf("pruned entry %s was rated: %+v", lids[idx], e)
+			}
 		}
 	}
-	if _, found, err := exporter.newestEntry(ctx, "SAMPLE", fmt.Sprintf("f%d", maxLoggedEntries+4)); err != nil || !found {
-		t.Fatalf("newest entry not found (%v)", err)
+
+	newest := lids[maxLoggedEntries+5]
+	rate(t, h, "rate-newest", newest, 9)
+	entry, ok := entryOn(h.site.Diary(), newest, clock.Now().In(stockholm).Format("2006-01-02"))
+	if !ok || entry.Rating != 9 {
+		t.Fatalf("newest entry = %+v (found %v), want rating 9", entry, ok)
 	}
+}
+
+// A 403 on the day's diary check runs the cookie verification probe after the
+// batch: a dead cookie fails the connection with INVALID_CREDENTIAL, while a
+// live cookie retries the play as TEMPORARY instead of PERMISSION_DENIED.
+func TestDiaryDayForbiddenVerifiesCookie(t *testing.T) {
+	dayPath := "/samplemember/diary/films/for/2026/11/16/"
+	t.Run("dead cookie", func(t *testing.T) {
+		h := newDiaryHarness(t)
+		h.connectCookie()
+		h.site.ExpireSessions()
+		h.site.Forbid(dayPath, true)
+		resp := h.apply(playEvent("play", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)))
+		if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
+			t.Fatalf("resp = %v, want INVALID_CREDENTIAL", resp)
+		}
+		if n := h.site.WriteProbes(); n != 1 {
+			t.Fatalf("write probes = %d, want 1", n)
+		}
+	})
+	t.Run("live cookie", func(t *testing.T) {
+		h := newDiaryHarness(t)
+		h.connectCookie()
+		h.site.Forbid(dayPath, true)
+		resp := h.apply(playEvent("play", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)))
+		if resp.GetFault() != nil || len(resp.GetResults()) != 1 {
+			t.Fatalf("resp = %v, want per-event RETRY without batch fault", resp)
+		}
+		r := resp.GetResults()[0]
+		if r.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY ||
+			r.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
+			t.Fatalf("result = %v, want RETRY/TEMPORARY", r)
+		}
+		if n := h.site.WriteProbes(); n != 1 {
+			t.Fatalf("write probes = %d, want 1", n)
+		}
+	})
 }

@@ -69,7 +69,7 @@ type Provider struct {
 	now        func() time.Time
 	films      *filmCatalog
 	traversals *listTraversals
-	diary      *diaryExporter
+	writes     *eventApplier
 }
 
 // New creates a Provider.
@@ -99,7 +99,7 @@ func New(opts Options) *Provider {
 		now:        now,
 		films:      films,
 		traversals: newListTraversals(30*time.Minute, opts.Store, films, location, now, logger),
-		diary:      newDiaryExporter(opts.Store, films, location, now, logger),
+		writes:     newEventApplier(opts.Store, films, location, now, logger),
 	}
 }
 
@@ -206,10 +206,6 @@ type session struct {
 	client   *letterboxd.Client
 	creds    credentials
 	original letterboxd.Session
-	// refused records that the site refused a write.
-	refused bool
-	// logPlays is the connection's SettingLogPlays.
-	logPlays bool
 }
 
 func (p *Provider) openSession(authCtx *pluginv1.WatchSyncAuthenticatedContext) (*session, *pluginv1.WatchSyncFault) {
@@ -222,12 +218,7 @@ func (p *Provider) openSession(authCtx *pluginv1.WatchSyncAuthenticatedContext) 
 		return nil, faultFor(err)
 	}
 	client.SetSession(creds.session)
-	return &session{
-		client: client, creds: creds, original: creds.session,
-		// A host without connection settings sends none, which is the
-		// default: off.
-		logPlays: authCtx.GetConnectionSettings()[SettingLogPlays] == "true",
-	}, nil
+	return &session{client: client, creds: creds, original: creds.session}, nil
 }
 
 // updated returns the credentials to persist when the site rotated the
@@ -240,43 +231,6 @@ func (s *session) updated() *pluginv1.WatchSyncCredentials {
 	creds := s.creds
 	creds.session = current
 	return creds.proto()
-}
-
-// write sends one write for a film. A refusal can be about this film or a dead
-// cookie; the plugin cannot sign in to tell the two apart, so ApplyEvents
-// verifies the cookie afterwards via verifyWritable.
-func (s *session) write(fn func() error) error {
-	err := fn()
-	if errors.Is(err, letterboxd.ErrSignedOut) {
-		return s.noteRefused()
-	}
-	return err
-}
-
-// noteRefused marks the session as having seen a refusal that may indicate a
-// dead cookie and returns errWriteRefused.
-func (s *session) noteRefused() error {
-	s.refused = true
-	return errWriteRefused
-}
-
-// verifyWritable checks whether a refused session still accepts writes. Only a
-// confirmed dead cookie fails the connection; if the check itself fails, the
-// refused films are simply retried.
-func (s *session) verifyWritable(ctx context.Context, logger hclog.Logger) *pluginv1.WatchSyncFault {
-	if !s.refused {
-		return nil
-	}
-	alive, err := s.client.SessionCanWrite(ctx)
-	if err != nil {
-		logger.Warn("letterboxd cookie check failed", "error", err)
-		return nil
-	}
-	if !alive {
-		logger.Warn("letterboxd no longer accepts the cookie", "username", s.creds.username)
-		return faultFor(errCookieInvalid)
-	}
-	return nil
 }
 
 // ListRemoteState returns the watchlist, ratings, or diary over one or more
@@ -323,160 +277,26 @@ func (p *Provider) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApply
 	if fault != nil {
 		return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
 	}
-	p.films.load(ctx)
-	defer p.films.flush(ctx)
-	results := make([]*pluginv1.WatchSyncApplyResult, 0, len(req.GetEvents()))
-	var paused *pluginv1.WatchSyncFault
-	for _, event := range req.GetEvents() {
-		if paused == nil && p.callNearlySpent(ctx) {
-			// A diary play can take several throttled requests; the rest
-			// waits for the next call rather than failing the whole one.
-			paused = newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
-				"Silo's time for this call ran out before this change; it will be retried.")
-		}
-		if paused != nil {
-			results = append(results, applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY, paused))
-			continue
-		}
-		result := p.applyOne(ctx, sess, event)
-		p.logger.Info("letterboxd event", "username", sess.creds.username,
-			"event", event.GetEventId(), "operation", event.GetOperation().String(),
-			"key", event.GetProviderItemKey(), "status", result.GetStatus().String(),
-			"reason", result.GetFault().GetSafeMessage())
-		if result.GetStatus() == pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY &&
-			result.GetFault().GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_RATE_LIMITED {
-			paused = result.GetFault()
-		}
-		results = append(results, result)
-	}
-	if paused == nil {
-		if fault := sess.verifyWritable(ctx, p.logger); fault != nil {
-			return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault, UpdatedCredentials: sess.updated()}, nil
-		}
+	results, batchFault := p.writes.applyBatch(ctx, writeBatch{
+		username: sess.creds.username,
+		client:   sess.client,
+		// A host without connection settings sends none, which is the
+		// default: off.
+		logPlays: req.GetContext().GetConnectionSettings()[SettingLogPlays] == "true",
+		events:   req.GetEvents(),
+	})
+	if batchFault != nil {
+		return &pluginv1.WatchSyncApplyEventsResponse{Fault: batchFault, UpdatedCredentials: sess.updated()}, nil
 	}
 	return &pluginv1.WatchSyncApplyEventsResponse{Results: results, UpdatedCredentials: sess.updated()}, nil
 }
 
-// applyOne handles one event through a single validation, target-resolution,
-// write, and result pipeline.
-func (p *Provider) applyOne(ctx context.Context, sess *session, event *pluginv1.WatchSyncEvent) *pluginv1.WatchSyncApplyResult {
-	var (
-		// ratingRemoval is a REMOVE_RATING, which must never be rejected: a
-		// film Letterboxd does not have, or lists as TV, has no rating to
-		// remove.
-		ratingRemoval bool
-		precheck      func() *pluginv1.WatchSyncApplyResult
-		apply         func(target writeTarget) (applied bool, err error)
-	)
-	switch event.GetOperation() {
-	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_ADD_TO_WATCHLIST:
-		apply = func(target writeTarget) (bool, error) {
-			return true, sess.write(func() error { return sess.client.SetInWatchlist(ctx, target.lid, target.slug, true) })
-		}
-	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_FROM_WATCHLIST:
-		apply = func(target writeTarget) (bool, error) {
-			return true, sess.write(func() error { return sess.client.SetInWatchlist(ctx, target.lid, target.slug, false) })
-		}
-	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING:
-		rating := int(event.GetRating())
-		if rating < 1 || rating > 10 {
-			return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "A rating must be from 1 to 10.")
-		}
-		apply = func(target writeTarget) (bool, error) { return true, p.applyRating(ctx, sess, target, rating) }
-	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING:
-		ratingRemoval = true
-		apply = func(target writeTarget) (bool, error) { return true, p.applyRating(ctx, sess, target, 0) }
-	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
-		precheck = func() *pluginv1.WatchSyncApplyResult {
-			if event.GetOccurredAt() == nil {
-				return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "The play has no time to date the diary entry with.")
-			}
-			eligible, err := p.diary.checkPlayEligible(ctx, sess, event.GetOccurredAt().AsTime())
-			if err != nil {
-				return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY,
-					newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY, "The plugin could not read its saved state; the play will be retried."))
-			}
-			if !eligible {
-				return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE, nil)
-			}
-			return nil
-		}
-		apply = func(target writeTarget) (bool, error) {
-			return p.diary.logPlay(ctx, sess, target, event.GetOccurredAt().AsTime())
-		}
-	default:
-		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "Letterboxd sync handles the watchlist, ratings, and diary.")
-	}
-	if event.GetMedia().GetMediaType() != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE {
-		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, "Letterboxd sync handles movies only.")
-	}
-	if precheck != nil {
-		if res := precheck(); res != nil {
-			return res
-		}
-	}
-
-	target, err := p.films.resolveTarget(ctx, sess.client, event.GetProviderItemKey(), event.GetMedia().GetExternalIds())
-	if err == nil && target.tv {
-		if ratingRemoval {
-			return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE, nil)
-		}
-		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "Letterboxd lists this title as TV, not a movie.")
-	}
-	if err == nil {
-		var applied bool
-		applied, err = apply(target)
-		if err == nil && !applied {
-			return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE, nil)
-		}
-	}
-	return p.writeResult(event, target, err, ratingRemoval)
-}
-
-// applyRating updates any recent plain diary entry logged by the plugin first,
-// then sets or clears the film's rating on Letterboxd.
-func (p *Provider) applyRating(ctx context.Context, sess *session, target writeTarget, rating int) error {
-	if err := p.diary.syncRating(ctx, sess, target.lid, rating); err != nil {
-		return err
-	}
-	return sess.write(func() error { return sess.client.SetRating(ctx, target.lid, target.slug, rating) })
-}
-
-// writeResult maps the outcome of a write to the event's result.
-func (p *Provider) writeResult(event *pluginv1.WatchSyncEvent, target writeTarget, err error, ratingRemoval bool) *pluginv1.WatchSyncApplyResult {
-	switch {
-	case err == nil:
-		return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED, nil)
-	case errors.Is(err, letterboxd.ErrNotFound) && ratingRemoval:
-		return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE, nil)
-	case errors.Is(err, letterboxd.ErrNotFound):
-		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT, "This movie is not on Letterboxd.")
-	case errors.Is(err, errWriteRefused):
-		p.logger.Warn("letterboxd refused a change", "lid", target.lid, "operation", event.GetOperation().String())
-		return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY,
-			newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY, "Letterboxd refused this change; it will be retried."))
-	default:
-		p.logger.Warn("letterboxd write failed", "error", err)
-		return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY, faultFor(err))
-	}
-}
-
 var (
-	// errWriteRefused is a write the site refused while the account looks
-	// fine, so only this change failed.
-	errWriteRefused = errors.New("letterboxd refused the change")
 	// errCookieInvalid is a cookie connection the site no longer accepts.
 	errCookieInvalid = fmt.Errorf("letterboxd did not accept the cookie: %w", letterboxd.ErrSignedOut)
 	// errCookieNotOwner is a new cookie that is dead or another member's.
 	errCookieNotOwner = errors.New("the cookie is not signed in as this username")
 )
-
-// callNearlySpent reports whether less than deadlineHeadroom is left before
-// the host's deadline for this call, too little to start another change.
-func (p *Provider) callNearlySpent(ctx context.Context) bool {
-	deadline, ok := ctx.Deadline()
-	return ok && time.Until(deadline) < deadlineHeadroom
-}
 
 func (p *Provider) pageDeadline(ctx context.Context, started time.Time) time.Time {
 	deadline := started.Add(p.pageBudget)
@@ -503,14 +323,6 @@ func listKind(kinds []pluginv1.WatchSyncRemoteStateKind) (letterboxd.ListKind, b
 	default:
 		return 0, false
 	}
-}
-
-func applyResult(event *pluginv1.WatchSyncEvent, status pluginv1.WatchSyncApplyStatus, fault *pluginv1.WatchSyncFault) *pluginv1.WatchSyncApplyResult {
-	return &pluginv1.WatchSyncApplyResult{EventId: event.GetEventId(), Status: status, Fault: fault}
-}
-
-func rejected(event *pluginv1.WatchSyncEvent, code pluginv1.WatchSyncFaultCode, message string) *pluginv1.WatchSyncApplyResult {
-	return applyResult(event, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED, newFault(code, message))
 }
 
 func newFault(code pluginv1.WatchSyncFaultCode, message string) *pluginv1.WatchSyncFault {
@@ -557,9 +369,6 @@ func faultFor(err error) *pluginv1.WatchSyncFault {
 	case errors.Is(err, errFilmPageMissing):
 		return newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
 			"A film on a Letterboxd list could not be read; the sync will be retried.")
-	case errors.Is(err, errDiaryRead):
-		return newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
-			"The Letterboxd diary page for the play's date was not found; the play will be retried.")
 	case errors.Is(err, letterboxd.ErrIncompleteList):
 		return newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
 			"The Letterboxd list changed while it was read; the sync will be retried.")

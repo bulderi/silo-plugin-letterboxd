@@ -89,6 +89,7 @@ type Site struct {
 	challenge       map[string]bool
 	challengeProbes bool
 	writeProbes     int
+	forbid          map[string]bool
 	rateLimit       map[string]bool
 	solver          *httptest.Server
 	solverError     string
@@ -109,6 +110,7 @@ func New(t testing.TB) *Site {
 		sessions:   map[string]bool{},
 		remembered: map[string]bool{},
 		challenge:  map[string]bool{},
+		forbid:     map[string]bool{},
 		rateLimit:  map[string]bool{},
 		refused:    map[string]bool{},
 		missing:    map[string]bool{},
@@ -362,6 +364,9 @@ func (s *Site) IssueRememberCookie() string {
 // Challenge makes a path answer with a Cloudflare challenge (or stop, on=false).
 func (s *Site) Challenge(path string, on bool) { s.mu.Lock(); s.challenge[path] = on; s.mu.Unlock() }
 
+// Forbid makes a path answer with Letterboxd's 403 page (or stop, on=false).
+func (s *Site) Forbid(path string, on bool) { s.mu.Lock(); s.forbid[path] = on; s.mu.Unlock() }
+
 // RateLimit makes a path answer 429 (or stop, on=false).
 func (s *Site) RateLimit(path string, on bool) { s.mu.Lock(); s.rateLimit[path] = on; s.mu.Unlock() }
 
@@ -414,6 +419,11 @@ func (s *Site) serve(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(Fixture(s.t, "challenge.html"))
 			return
 		}
+	}
+	if s.forbid[r.URL.Path] {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write(Fixture(s.t, "forbidden.html"))
+		return
 	}
 	if s.rateLimit[r.URL.Path] {
 		w.Header().Set("Retry-After", "120")

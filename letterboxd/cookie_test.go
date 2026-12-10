@@ -1,75 +1,89 @@
-package letterboxd
+package letterboxd_test
 
 import (
 	"context"
-	stdhttp "net/http"
+	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"strings"
 	"testing"
 
-	http "github.com/bogdanfinn/fhttp"
-
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
+	"github.com/bulderi/silo-plugin-letterboxd/letterboxd"
 )
 
-func TestRedirectsStayOnTheSite(t *testing.T) {
-	base, err := url.Parse("https://letterboxd.example")
-	if err != nil {
-		t.Fatal(err)
-	}
-	check := stayOnSite(base)
-	cases := []struct {
-		name, target string
-		via          int
-		ok           bool
-	}{
-		{"same site", "https://letterboxd.example/film/some-film/", 1, true},
-		{"plain http", "http://letterboxd.example/film/some-film/", 1, false},
-		{"other host", "https://evil.example/", 1, false},
-		{"subdomain", "https://a.letterboxd.example/", 1, false},
-		{"too many", "https://letterboxd.example/film/some-film/", maxRedirects, false},
-	}
-	for _, tc := range cases {
-		target, err := url.Parse(tc.target)
+// The client refuses redirects to another host, scheme, or past the redirect
+// cap, so session cookies never leave the site.
+func TestClientRedirectPolicies(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("other host", func(t *testing.T) {
+		hit := false
+		other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit = true }))
+		defer other.Close()
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+"/film/some-film/", http.StatusFound)
+		}))
+		defer site.Close()
+
+		c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = check(&http.Request{URL: target}, make([]*http.Request, tc.via))
-		if (err == nil) != tc.ok {
-			t.Errorf("%s: err = %v, want ok = %v", tc.name, err, tc.ok)
+		c.SetSession(letterboxd.Session{Remember: "remember"})
+		if _, err := c.FilmByExternalID(ctx, "tmdb", "1"); err == nil {
+			t.Fatal("want an error for a redirect to another host")
 		}
-	}
-}
+		if hit {
+			t.Fatal("the client followed a redirect to another host")
+		}
+	})
 
-// The client must be built with the policy, not only have one defined.
-func TestClientRefusesARedirectOffTheSite(t *testing.T) {
-	hit := false
-	other := httptest.NewServer(stdhttp.HandlerFunc(func(stdhttp.ResponseWriter, *stdhttp.Request) { hit = true }))
-	defer other.Close()
-	site := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-		stdhttp.Redirect(w, r, other.URL+"/", stdhttp.StatusFound)
-	}))
-	defer site.Close()
-	c, err := New(Options{BaseURL: site.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.SetSession(Session{Remember: "remember"})
-	if _, err := c.FilmByExternalID(context.Background(), "tmdb", "1"); err == nil {
-		t.Fatal("want an error for a redirect to another site")
-	}
-	if hit {
-		t.Fatal("the client followed a redirect to another site")
-	}
+	t.Run("scheme change", func(t *testing.T) {
+		var siteURL string
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpsURL := strings.Replace(siteURL, "http://", "https://", 1) + "/film/some-film/"
+			http.Redirect(w, r, httpsURL, http.StatusFound)
+		}))
+		defer site.Close()
+		siteURL = site.URL
+
+		c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.FilmByExternalID(ctx, "tmdb", "1"); err == nil || !strings.Contains(err.Error(), "another site") {
+			t.Fatalf("scheme-change redirect = %v, want off-site error", err)
+		}
+	})
+
+	t.Run("too many redirects", func(t *testing.T) {
+		hops := 0
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hops++
+			http.Redirect(w, r, r.URL.Path, http.StatusFound)
+		}))
+		defer site.Close()
+
+		c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.FilmByExternalID(ctx, "tmdb", "1"); err == nil || !strings.Contains(err.Error(), "stopped after") {
+			t.Fatalf("redirect loop = %v, want max-redirects error", err)
+		}
+		if hops > 11 {
+			t.Fatalf("followed %d hops, want <= 11", hops)
+		}
+	})
 }
 
 func TestIsSignedInAsIgnoresCase(t *testing.T) {
-	site := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`<select name="language"><option value="en"></select><input name="locale" value="en">` +
 			`<input name="username" value="SampleMember">`))
 	}))
 	defer site.Close()
-	c, err := New(Options{BaseURL: site.URL})
+	c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,11 +98,11 @@ func TestIsSignedInAsIgnoresCase(t *testing.T) {
 
 func TestSessionCanWrite(t *testing.T) {
 	site := fakesite.New(t)
-	c, err := New(Options{BaseURL: site.URL})
+	c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.SetSession(Session{Remember: site.IssueRememberCookie()})
+	c.SetSession(letterboxd.Session{Remember: site.IssueRememberCookie()})
 	if ok, err := c.SessionCanWrite(context.Background()); err != nil || !ok {
 		t.Fatalf("live cookie: %v, %v", ok, err)
 	}
@@ -118,7 +132,7 @@ func TestParseRememberCookie(t *testing.T) {
 		{"non-ascii", "lösenord", "", false},
 	}
 	for _, tc := range cases {
-		got, ok := ParseRememberCookie(tc.input)
+		got, ok := letterboxd.ParseRememberCookie(tc.input)
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("%s: got %q, %v; want %q, %v", tc.name, got, ok, tc.want, tc.ok)
 		}

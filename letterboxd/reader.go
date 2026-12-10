@@ -95,7 +95,7 @@ func (r *ListReader) ReadPage(ctx context.Context, c *Client) (ListPage, error) 
 			r.films = append(r.films, film)
 		}
 	}
-	r.next = page.NextPath
+	r.next = page.nextPath
 	if r.next != "" && r.stop != nil && r.stop(page) {
 		r.next = ""
 		r.stopped = true

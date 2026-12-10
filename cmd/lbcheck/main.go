@@ -22,12 +22,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"flag"
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -335,51 +333,22 @@ func checkRerate(ctx context.Context, client *letterboxd.Client, username string
 	fmt.Printf("   your rating is %d/10 again\n", old)
 }
 
-var (
-	debug         *bool
-	quotedValue   = regexp.MustCompile(`"[^"]*"`)
-	tokenLikeWord = regexp.MustCompile(`\b[A-Za-z0-9_\-]{24,}\b`)
-)
+var debug *bool
 
-// debugPage prints the person script of a page with every string value and
-// token-like word redacted, except the member's own login name.
+// debugPage prints the redacted person script of a page.
 func debugPage(ctx context.Context, client *letterboxd.Client, path, login string) {
-	status, final, body, cookies, err := client.DebugPage(ctx, path)
+	info, err := client.DebugPage(ctx, path, login)
 	if err != nil {
 		fmt.Printf("   debug %s: %v\n", path, err)
 		return
 	}
-	fmt.Printf("   debug GET %s -> %d (final %s), %d bytes, cookies %v\n", path, status, final, len(body), cookies)
-	block := findPersonBlock(body)
-	if block == nil {
+	fmt.Printf("   debug GET %s -> %d (final %s), %d bytes, cookies %v\n",
+		path, info.Status, info.FinalPath, info.BodyBytes, info.CookieNames)
+	if info.PersonBlock == "" {
 		fmt.Println("   debug: no person block found")
 		return
 	}
-	redacted := quotedValue.ReplaceAllFunc(block, func(v []byte) []byte {
-		if strings.EqualFold(string(v), `"`+login+`"`) {
-			return v
-		}
-		return []byte(`"…"`)
-	})
-	redacted = tokenLikeWord.ReplaceAll(redacted, []byte("…"))
-	fmt.Printf("   debug person block:\n%s\n", redacted)
-}
-
-// findPersonBlock returns the inline `person = { ... };` script, at most 3000
-// bytes of it.
-func findPersonBlock(body []byte) []byte {
-	start := bytes.Index(body, []byte("person = {"))
-	if start < 0 {
-		return nil
-	}
-	rest := body[start:]
-	if len(rest) > 3000 {
-		rest = rest[:3000]
-	}
-	if end := bytes.Index(rest, []byte("};")); end >= 0 {
-		rest = rest[:end+2]
-	}
-	return rest
+	fmt.Printf("   debug person block:\n%s\n", info.PersonBlock)
 }
 
 func step(name string) { fmt.Println(name) }

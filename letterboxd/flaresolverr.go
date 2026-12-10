@@ -108,10 +108,10 @@ func (c *Client) getPage(ctx context.Context, path string, follow bool) (respons
 	return c.solve(ctx, path, follow)
 }
 
-// solve loads a page through FlareSolverr and maps the answer the way get
-// maps the client's own.
+// solve loads a page through FlareSolverr and maps the answer through the
+// same origin, challenge, rate-limit, and status pipeline as direct requests.
 func (c *Client) solve(ctx context.Context, path string, follow bool) (response, error) {
-	if err := c.throttle.Wait(ctx); err != nil {
+	if err := c.throttle.wait(ctx); err != nil {
 		return response{}, err
 	}
 	status, final, body, err := c.solver.get(ctx, c.abs(path))
@@ -125,21 +125,17 @@ func (c *Client) solve(ctx context.Context, path string, follow bool) (response,
 	}
 	// The browser follows redirects; the client follows them only when asked
 	// and never off the site.
-	if final.Scheme != c.base.Scheme || final.Host != c.base.Host {
+	if !sameOrigin(c.base, final) {
 		return response{}, errors.New("letterboxd redirected to another site")
 	}
 	if !follow && final.EscapedPath() != path && final.Path != path {
 		return response{}, &StatusError{Method: http.MethodGet, Path: path, Status: http.StatusFound}
 	}
-	// A rendered page loads Cloudflare's scripts too, so as in isChallenge
-	// the markers count only on a refusal.
-	if (status == http.StatusForbidden || status == http.StatusServiceUnavailable) && challengeBody(body) {
-		return response{}, ErrChallenge
+	raw, err := classifyResponse(status, body, final.Path, "", false)
+	if err != nil {
+		return response{}, err
 	}
-	if status == http.StatusTooManyRequests {
-		return response{}, &RateLimitError{RetryAfter: retryAfter("")}
-	}
-	resp, err := pageResult(path, response{status: status, body: body, path: final.Path})
+	resp, err := pageResult(path, raw)
 	if err == nil && c.solved != nil {
 		c.solved(path)
 	}

@@ -27,12 +27,12 @@ type Poster struct {
 	WatchedOn string
 }
 
-// ListPage is one page of a member's film list: the watchlist or the rated
-// films.
+// ListPage is one page of a member's film list: the watchlist, rated films, or
+// diary.
 type ListPage struct {
 	Films []Poster
-	// NextPath is the path of the next page, or "" on the last page.
-	NextPath string
+	// nextPath is the path of the next page, or "" on the last page.
+	nextPath string
 	// Total is the number of entries the whole list has, as the page reports
 	// it, or -1 when the page does not say.
 	Total int
@@ -65,6 +65,8 @@ var (
 	// a ratings page's heading. The heading names a guest's view of the
 	// member, so it reads the same for the member signed in.
 	ratedCountPattern = regexp.MustCompile(`\bwatched\s+([\d,]+)\s+films?\b`)
+	quotedValue       = regexp.MustCompile(`"[^"]*"`)
+	tokenLikeWord     = regexp.MustCompile(`\b[A-Za-z0-9_\-]{24,}\b`)
 )
 
 // ErrUnexpectedPage means a page did not have the structure the parser
@@ -176,8 +178,8 @@ func parseListPage(body []byte, ratings bool) (ListPage, error) {
 				if n, ok := ratedClass(attrs["class"]); ok && len(page.Films) == gridFilms+1 {
 					page.Films[gridFilms].Rating = n
 				}
-			case tok.Data == "a" && hasClass(attrs["class"], "next") && page.NextPath == "":
-				page.NextPath = attrs["href"]
+			case tok.Data == "a" && hasClass(attrs["class"], "next") && page.nextPath == "":
+				page.nextPath = attrs["href"]
 			case !ratings && hasClass(attrs["class"], "js-watchlist-content") && page.Total < 0:
 				if n, err := strconv.Atoi(strings.TrimSpace(attrs["data-num-entries"])); err == nil && n >= 0 {
 					page.Total = n
@@ -253,11 +255,11 @@ func parseDiaryPage(body []byte) (ListPage, error) {
 				if m := diaryDatePattern.FindStringSubmatch(attrs["href"]); m != nil {
 					entry.WatchedOn = m[1] + "-" + m[2] + "-" + m[3]
 				}
-			case rowDepth == 0 && tok.Data == "a" && hasClass(attrs["class"], "next") && page.NextPath == "" &&
+			case rowDepth == 0 && tok.Data == "a" && hasClass(attrs["class"], "next") && page.nextPath == "" &&
 				strings.Contains(attrs["href"], "/diary/films/page/"):
 				// A day's page links its next day as "next"; only the diary's own
 				// pages continue a read.
-				page.NextPath = attrs["href"]
+				page.nextPath = attrs["href"]
 			case hasClass(attrs["class"], "filtered-message") && hasClass(attrs["class"], "empty-text"):
 				page.Total = 0
 			}
@@ -416,4 +418,29 @@ func hasClass(classAttr, class string) bool {
 		}
 	}
 	return false
+}
+
+// redactPersonBlock extracts the inline `person = { ... };` script (up to 3000
+// bytes) and redacts every quoted string and long token-like word except
+// username.
+func redactPersonBlock(body []byte, username string) string {
+	start := bytes.Index(body, []byte("person = {"))
+	if start < 0 {
+		return ""
+	}
+	rest := body[start:]
+	if len(rest) > 3000 {
+		rest = rest[:3000]
+	}
+	if end := bytes.Index(rest, []byte("};")); end >= 0 {
+		rest = rest[:end+2]
+	}
+	redacted := quotedValue.ReplaceAllFunc(rest, func(v []byte) []byte {
+		if username != "" && strings.EqualFold(string(v), `"`+username+`"`) {
+			return v
+		}
+		return []byte(`"…"`)
+	})
+	redacted = tokenLikeWord.ReplaceAll(redacted, []byte("…"))
+	return string(redacted)
 }

@@ -23,8 +23,8 @@ import (
 //go:embed testdata/*.html
 var fixtures embed.FS
 
-// Fixture returns one of the static HTML fixtures.
-func Fixture(t testing.TB, name string) []byte {
+// fixture returns one of the static HTML error fixtures.
+func fixture(t testing.TB, name string) []byte {
 	t.Helper()
 	body, err := fixtures.ReadFile("testdata/" + name)
 	if err != nil {
@@ -412,20 +412,20 @@ func (s *Site) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.challenge[r.URL.Path] {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(Fixture(s.t, "challenge.html"))
+		_, _ = w.Write(fixture(s.t, "challenge.html"))
 		return
 	}
 	if s.isWriteProbe(r) {
 		s.writeProbes++
 		if s.challengeProbes {
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write(Fixture(s.t, "challenge.html"))
+			_, _ = w.Write(fixture(s.t, "challenge.html"))
 			return
 		}
 	}
 	if s.forbid[r.URL.Path] {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(Fixture(s.t, "forbidden.html"))
+		_, _ = w.Write(fixture(s.t, "forbidden.html"))
 		return
 	}
 	if s.rateLimit[r.URL.Path] {
@@ -514,7 +514,7 @@ func (s *Site) newSession(w http.ResponseWriter) {
 func (s *Site) watchlistPage(w http.ResponseWriter, path, root string, signedIn bool) {
 	if s.private && !signedIn {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(Fixture(s.t, "forbidden.html"))
+		_, _ = w.Write(fixture(s.t, "forbidden.html"))
 		return
 	}
 	page, start, end, ok := s.pageBounds(path, root, len(s.watchlist))
@@ -780,7 +780,7 @@ func (s *Site) changeLogEntry(w http.ResponseWriter, r *http.Request, entryID st
 func (s *Site) postLogEntry(w http.ResponseWriter, r *http.Request, signedIn bool) {
 	if !signedIn || r.Header.Get("x-csrf-token") != csrfValue {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(Fixture(s.t, "forbidden.html"))
+		_, _ = w.Write(fixture(s.t, "forbidden.html"))
 		return
 	}
 	var req struct {
@@ -919,7 +919,7 @@ func (s *Site) isWriteProbe(r *http.Request) bool {
 func (s *Site) patchWatchlist(w http.ResponseWriter, r *http.Request, lid string, signedIn bool) {
 	if !signedIn || r.Header.Get("x-csrf-token") != csrfValue {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(Fixture(s.t, "forbidden.html"))
+		_, _ = w.Write(fixture(s.t, "forbidden.html"))
 		return
 	}
 	if _, ok := s.filmByLID(lid); !ok {
@@ -972,7 +972,7 @@ func (s *Site) patchWatchlist(w http.ResponseWriter, r *http.Request, lid string
 func (s *Site) patchRating(w http.ResponseWriter, r *http.Request, lid string, signedIn bool) {
 	if !signedIn || r.Header.Get("x-csrf-token") != csrfValue {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(Fixture(s.t, "forbidden.html"))
+		_, _ = w.Write(fixture(s.t, "forbidden.html"))
 		return
 	}
 	if _, ok := s.filmByLID(lid); !ok {

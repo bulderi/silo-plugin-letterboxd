@@ -79,8 +79,8 @@ type Throttle struct {
 // NewThrottle allows at most one request per interval.
 func NewThrottle(interval time.Duration) *Throttle { return &Throttle{interval: interval} }
 
-// Wait blocks until the next request slot or until ctx ends.
-func (t *Throttle) Wait(ctx context.Context) error {
+// wait blocks until the next request slot or until ctx ends.
+func (t *Throttle) wait(ctx context.Context) error {
 	if t == nil || t.interval <= 0 {
 		return ctx.Err()
 	}
@@ -185,11 +185,15 @@ func stayOnSite(base *url.URL) func(*http.Request, []*http.Request) error {
 		if len(via) >= maxRedirects {
 			return fmt.Errorf("stopped after %d redirects", maxRedirects)
 		}
-		if req.URL.Scheme != base.Scheme || req.URL.Host != base.Host {
+		if !sameOrigin(base, req.URL) {
 			return errors.New("letterboxd redirected to another site")
 		}
 		return nil
 	}
+}
+
+func sameOrigin(base, target *url.URL) bool {
+	return target != nil && target.Scheme == base.Scheme && target.Host == base.Host
 }
 
 // ParseRememberCookie returns the remember-me cookie's value from what a member
@@ -270,17 +274,35 @@ func (c *Client) Home(ctx context.Context) error {
 	return nil
 }
 
-// DebugPage fetches a page for diagnostics and reports its status, final path,
-// body, and the names (not values) of the cookies in the jar.
-func (c *Client) DebugPage(ctx context.Context, path string) (status int, finalPath string, body []byte, cookieNames []string, err error) {
+// PageDebug is a redacted diagnostic summary of one site page.
+type PageDebug struct {
+	Status      int
+	FinalPath   string
+	BodyBytes   int
+	CookieNames []string
+	// PersonBlock is the inline `person = { ... };` script with string values
+	// (other than the caller's username) and long token-like words redacted.
+	PersonBlock string
+}
+
+// DebugPage fetches a page for diagnostics and returns its status, final path,
+// byte count, cookie names (never values), and redacted person script.
+func (c *Client) DebugPage(ctx context.Context, path, username string) (PageDebug, error) {
 	resp, err := c.send(ctx, request{method: http.MethodGet, path: path})
 	if err != nil {
-		return 0, "", nil, nil, err
+		return PageDebug{}, err
 	}
+	var cookieNames []string
 	for _, cookie := range c.http.GetCookies(c.rootURL()) {
 		cookieNames = append(cookieNames, cookie.Name)
 	}
-	return resp.status, resp.path, resp.body, cookieNames, nil
+	return PageDebug{
+		Status:      resp.status,
+		FinalPath:   resp.path,
+		BodyBytes:   len(resp.body),
+		CookieNames: cookieNames,
+		PersonBlock: redactPersonBlock(resp.body, username),
+	}, nil
 }
 
 // lists is where each member list starts, relative to the member's page,
@@ -809,7 +831,7 @@ func pageResult(path string, resp response) (response, error) {
 }
 
 func (c *Client) send(ctx context.Context, r request) (response, error) {
-	if err := c.throttle.Wait(ctx); err != nil {
+	if err := c.throttle.wait(ctx); err != nil {
 		return response{}, err
 	}
 	var body io.Reader
@@ -855,17 +877,17 @@ func (c *Client) send(ctx context.Context, r request) (response, error) {
 	if err != nil {
 		return response{}, fmt.Errorf("read letterboxd %s %s: %w", r.method, r.path, err)
 	}
-	if isChallenge(resp, raw) {
-		return response{}, ErrChallenge
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return response{}, &RateLimitError{RetryAfter: retryAfter(resp.Header.Get("retry-after"))}
-	}
 	final := r.path
 	if resp.Request != nil && resp.Request.URL != nil {
 		final = resp.Request.URL.Path
 	}
-	return response{status: resp.StatusCode, body: raw, path: final}, nil
+	return classifyResponse(
+		resp.StatusCode,
+		raw,
+		final,
+		resp.Header.Get("retry-after"),
+		resp.Header.Get("cf-mitigated") == "challenge",
+	)
 }
 
 func (c *Client) abs(path string) string { return c.base.String() + path }
@@ -885,14 +907,16 @@ func (c *Client) cookie(name string) string {
 	return ""
 }
 
-func isChallenge(resp *http.Response, body []byte) bool {
-	if resp.Header.Get("cf-mitigated") == "challenge" {
-		return true
+// classifyResponse maps Cloudflare challenges and 429 rate limits for both
+// direct HTTP answers and FlareSolverr browser answers.
+func classifyResponse(status int, body []byte, finalPath, retryAfterHeader string, cfMitigated bool) (response, error) {
+	if cfMitigated || ((status == http.StatusForbidden || status == http.StatusServiceUnavailable) && challengeBody(body)) {
+		return response{}, ErrChallenge
 	}
-	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusServiceUnavailable {
-		return false
+	if status == http.StatusTooManyRequests {
+		return response{}, &RateLimitError{RetryAfter: retryAfter(retryAfterHeader)}
 	}
-	return challengeBody(body)
+	return response{status: status, body: body, path: finalPath}, nil
 }
 
 // challengeBody reports whether a page is Cloudflare's interstitial.

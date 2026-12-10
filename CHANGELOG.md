@@ -3,6 +3,28 @@
 Notable changes to the Letterboxd watch-provider plugin. Versions follow
 `version` in `manifest.json`; each release is tagged `v<version>`.
 
+## 0.5.4 — 2026-12-10
+
+- Refusal probes during `ApplyEvents` now load their CSRF cookie from the
+  refused film's page instead of the front page (falling back to the front page
+  only if that film page returns 404), and skip the probe when another write in
+  the same batch already succeeded.
+- A `403` on any page of a ratings or diary read now asks for a new cookie,
+  matching watchlist reads.
+- Member-edited diary entries are forgotten once detected so later Silo ratings
+  do not re-fetch them, and replacing or dropping a newer rewatch entry can no
+  longer fall back to an earlier viewing's entry.
+- Film cache, watchlist snapshot, and account state reads and writes now run
+  without holding in-memory locks across host RPCs, with single-pass shard
+  flushing, generation-guarded eviction, and direct `byLID` external-ID lookups
+  that cannot desync on trim.
+- Pop-on-checkout random page tokens replace stateful token checkout so
+  concurrent calls, replays, or another account's token guess cannot race on or
+  evict an active list read.
+- Simplified `letterboxd/` and `provider/` (`Client.ListPage`, unified HTTP
+  status handling, zero-allocation HTML attribute scanning, flattened
+  `Provider`, and black-box `provider_test` coverage).
+
 ## 0.5.3 — 2026-12-10
 
 - Active page tokens are checked out exclusively, so concurrent requests with

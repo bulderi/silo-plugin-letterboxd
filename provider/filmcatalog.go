@@ -16,14 +16,6 @@ import (
 	"github.com/bulderi/silo-plugin-letterboxd/letterboxd"
 )
 
-// StateStore is the host's per-installation key/value store (runtime host
-// instance state). Keys are at most 256 bytes, values at most 256 KiB, and an
-// installation holds at most 256 keys.
-type StateStore interface {
-	Read(ctx context.Context, key string) ([]byte, bool, error)
-	Write(ctx context.Context, key string, value []byte) error
-}
-
 const (
 	cacheShards        = 64
 	maxShardBytes      = 240 << 10 // headroom under the host's 256 KiB value limit
@@ -140,10 +132,11 @@ func newFilmCatalog(store StateStore, now func() time.Time, logger hclog.Logger)
 	}
 }
 
-// load warms the catalog from host state once, warning and continuing on a
-// store failure. A failed load leaves loaded=false so flush waits until a
-// later load succeeds and never overwrites stored shards with a partial copy.
-func (c *filmCatalog) load(ctx context.Context) {
+// ensureLoaded warms the catalog from host state on first lookup, warning and
+// continuing on a store failure. A failed load leaves loaded=false so flush
+// waits until a later load succeeds and never overwrites stored shards with a
+// partial copy.
+func (c *filmCatalog) ensureLoaded(ctx context.Context) {
 	if err := c.loadStore(ctx); err != nil {
 		c.logger.Warn("letterboxd film cache unavailable; continuing without it", "error", err)
 	}
@@ -169,6 +162,7 @@ func (c *filmCatalog) resolvePoster(
 	poster letterboxd.Poster,
 	allowNetwork bool,
 ) (cachedFilm, posterResolution, error) {
+	c.ensureLoaded(ctx)
 	if film, ok := c.byLIDFresh(poster.LID); ok {
 		return film, posterFromCache, nil
 	}
@@ -207,6 +201,7 @@ func (c *filmCatalog) resolveTarget(
 	providerItemKey string,
 	externalIDs map[string]string,
 ) (writeTarget, error) {
+	c.ensureLoaded(ctx)
 	if lid, ok := strings.CutPrefix(providerItemKey, itemKeyPrefix); ok && letterboxd.ValidLID(lid) {
 		// Keys come from our own reads, which only return movies, so the LID
 		// alone is enough to write.
@@ -252,6 +247,7 @@ func (c *filmCatalog) ensureUID(ctx context.Context, client *letterboxd.Client, 
 	if target.uid != "" || target.slug == "" {
 		return target.uid, nil
 	}
+	c.ensureLoaded(ctx)
 	page, err := client.Film(ctx, target.slug)
 	switch {
 	case err == nil:

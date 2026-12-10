@@ -1053,15 +1053,38 @@ func TestFilmCacheShardsStayWithinHostLimits(t *testing.T) {
 }
 
 func TestFilmCacheExpiry(t *testing.T) {
-	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
-	catalog := newFilmCatalog(nil, func() time.Time { return now }, nil)
-	catalog.put(cachedFilm{LID: "aA1", TMDBID: "1", TMDBType: "movie", CheckedAt: now.Add(-100 * 24 * time.Hour).Unix()})
-	catalog.put(cachedFilm{LID: "eE5", TMDBID: "5", TMDBType: "tv", CheckedAt: now.Add(-40 * 24 * time.Hour).Unix()})
-	if _, ok := catalog.byLIDFresh("aA1"); !ok {
-		t.Error("a 100-day-old movie entry should still be fresh")
+	clock := newManualClock(time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC))
+	h := newHarness(t, func(o *Options) { o.Now = clock.Now })
+	h.site.SetWatchlist("aA1", "eE5")
+	h.connectCookie()
+
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
 	}
-	if _, ok := catalog.byLIDFresh("eE5"); ok {
-		t.Error("a 40-day-old non-movie entry should be rechecked")
+	if n := h.site.CountRequests("GET /film/"); n != 2 {
+		t.Fatalf("initial film fetches = %d, want 2", n)
+	}
+
+	// After 40 days (> 30d negative TTL, < 180d positive TTL), only the TV
+	// entry is rechecked; the movie stays cached.
+	clock.Add(40 * 24 * time.Hour)
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
+	}
+	if got := h.site.CountRequests("GET /film/the-quiet-harbor/"); got != 1 {
+		t.Errorf("movie fetches after 40d = %d, want 1 (still fresh)", got)
+	}
+	if got := h.site.CountRequests("GET /film/the-mini-series/"); got != 2 {
+		t.Errorf("TV fetches after 40d = %d, want 2 (rechecked after negative TTL)", got)
+	}
+
+	// After 190 days total (> 180d positive TTL), the movie is refreshed too.
+	clock.Add(150 * 24 * time.Hour)
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
+	}
+	if got := h.site.CountRequests("GET /film/the-quiet-harbor/"); got != 2 {
+		t.Errorf("movie fetches after 190d = %d, want 2 (refreshed after positive TTL)", got)
 	}
 }
 
@@ -1096,56 +1119,96 @@ func (f *failingStore) Read(ctx context.Context, key string) ([]byte, bool, erro
 }
 
 // Lookups made while the stored cache could not be read must not overwrite
-// the stored entries; they are merged once the store answers.
+// the stored entries; they are merged once the store answers, with newer
+// lookups winning over older stored copies.
 func TestFilmCacheFlushWaitsForLoad(t *testing.T) {
-	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
+	clock := newManualClock(time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC))
 	store := &failingStore{memStore: newMemStore()}
-	stored := newFilmCatalog(store, clock, nil)
-	if err := stored.loadStore(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	// Two films that share a shard: one stored earlier, one looked up later.
-	first, second := "aA1", ""
-	for i := 0; second == ""; i++ {
-		if lid := fmt.Sprintf("L%d", i); shardOf(lid) == shardOf(first) {
-			second = lid
-		}
-	}
-	stored.put(cachedFilm{LID: first, TMDBID: "1", TMDBType: "movie", CheckedAt: now.Unix() - 10})
-	if err := stored.flushStore(context.Background()); err != nil {
-		t.Fatal(err)
+	h := newHarness(t, func(o *Options) { o.Store = store; o.Now = clock.Now })
+	// 65 films across 64 shards guarantees shard sharing without reaching
+	// into the shard hash function.
+	lids := manyFilms(h, cacheShards+1)
+	h.site.SetWatchlist(lids...)
+	h.connectCookie()
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
 	}
 
+	// Store goes unreachable; a restarted provider looks up a new film (aA1)
+	// and a newer version of m0 (updated TMDB id). Neither may clobber the
+	// stored shards while the store is unreadable.
 	store.failing = true
-	restarted := newFilmCatalog(store, clock, nil)
-	if err := restarted.loadStore(context.Background()); err == nil {
-		t.Fatal("load should fail while the store is unreachable")
+	clock.Add(time.Hour)
+	h.site.AddFilms(fakesite.Film{
+		LID: "m0", Slug: "film-number-0", Title: "Film 0", Year: 2000,
+		TMDBID: "9990000", TMDBType: "movie",
+	})
+	h.site.SetWatchlist("aA1", "m0")
+	h.p = New(Options{BaseURL: h.site.URL, Store: store, Now: clock.Now})
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
 	}
-	restarted.put(cachedFilm{LID: second, TMDBID: "2", TMDBType: "movie", CheckedAt: now.Unix()})
-	// A newer lookup of the stored film must win over the stored copy.
-	restarted.put(cachedFilm{LID: first, TMDBID: "1-newer", TMDBType: "movie", CheckedAt: now.Unix()})
-	if err := restarted.flushStore(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+
+	// Once the store heals, a lookup merges stored shards with the in-memory
+	// lookups and flushes them.
 	store.failing = false
-	if err := restarted.loadStore(context.Background()); err != nil {
-		t.Fatal(err)
+	h.site.SetWatchlist("bB2")
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
 	}
-	if err := restarted.flushStore(context.Background()); err != nil {
-		t.Fatal(err)
+
+	// A freshly restarted provider sees every original film, the added film,
+	// and the newer TMDB id for m0 without fetching a single film page.
+	all := append([]string{"aA1"}, lids...)
+	h.site.SetWatchlist(all...)
+	h.p = New(Options{BaseURL: h.site.URL, Store: store, Now: clock.Now})
+	before := h.site.CountRequests("GET /film/")
+	items, _, fault := h.listAll()
+	if fault != nil || len(items) != len(all) {
+		t.Fatalf("after restart: %d items, fault %v; want %d", len(items), fault, len(all))
 	}
-	check := newFilmCatalog(store, clock, nil)
-	if err := check.loadStore(context.Background()); err != nil {
-		t.Fatal(err)
+	if fetched := h.site.CountRequests("GET /film/") - before; fetched != 0 {
+		t.Fatalf("restarted provider fetched %d film pages, want 0 (stored entries must survive)", fetched)
 	}
-	for _, lid := range []string{first, second} {
-		if _, ok := check.byLIDFresh(lid); !ok {
-			t.Errorf("%s missing from the stored cache", lid)
+	for _, item := range items {
+		if item.GetProviderItemKey() == "letterboxd:m0" {
+			if got := item.GetMedia().GetExternalIds()["tmdb"]; got != "9990000" {
+				t.Fatalf("m0 TMDB id = %q, want 9990000 (stored copy overwrote newer lookup)", got)
+			}
 		}
 	}
-	if film, _ := check.byLIDFresh(first); film.TMDBID != "1-newer" {
-		t.Errorf("stored copy overwrote the newer lookup: %+v", film)
+}
+
+// Rejected calls and expired page tokens do not trigger 64 cold-start shard
+// reads from host state.
+func TestFilmCacheLazyLoadsOnlyWhenNeeded(t *testing.T) {
+	h := newHarness(t)
+	h.site.SetWatchlist("aA1")
+	h.connectCookie()
+
+	// Expired page token rejects before touching the film cache.
+	resp, err := h.p.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+		Context:    h.authContext(),
+		StateKinds: []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST},
+		PageToken:  "dead:1",
+	})
+	if err != nil || resp.GetFault() == nil {
+		t.Fatalf("expired token = %v, %v", resp, err)
+	}
+	// Rejected series event and disabled MARK_WATCHED never resolve a film.
+	series := movieEvent("series", opAdd, "", map[string]string{"tmdb": "5550005"})
+	series.Media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_SERIES
+	h.apply(series, playEvent("off", map[string]string{"tmdb": "5550001"}, time.Now()))
+	if h.store.reads != 0 {
+		t.Fatalf("store reads = %d before any film lookup, want 0", h.store.reads)
+	}
+
+	// A real watchlist read loads the film cache lazily.
+	if items, _, fault := h.listAll(); fault != nil || len(items) != 1 {
+		t.Fatalf("items = %v, fault = %v", keys(items), fault)
+	}
+	if h.store.reads == 0 {
+		t.Fatal("film cache never loaded on first real lookup")
 	}
 }
 

@@ -25,6 +25,14 @@ const (
 	deadlineHeadroom = 30 * time.Second
 )
 
+// StateStore is the host's per-installation key/value store (runtime host
+// instance state). Keys are at most 256 bytes, values at most 256 KiB, and an
+// installation holds at most 256 keys.
+type StateStore interface {
+	Read(ctx context.Context, key string) ([]byte, bool, error)
+	Write(ctx context.Context, key string, value []byte) error
+}
+
 // Options configures a Provider.
 type Options struct {
 	// BaseURL overrides https://letterboxd.com (tests).

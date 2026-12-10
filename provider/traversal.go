@@ -107,7 +107,6 @@ func (tr *listTraversal) finished() bool {
 
 // step advances a new or resumed traversal within req.deadline.
 func (t *listTraversals) step(ctx context.Context, req traversalRequest) (traversalResult, error) {
-	t.films.load(ctx)
 	defer t.films.flush(ctx)
 
 	tr, err := t.acquire(req)

@@ -117,7 +117,6 @@ func newEventApplier(store StateStore, films *filmCatalog, location *time.Locati
 // per-event results or a connection-level fault when a refusal probe confirms
 // the session cookie is dead.
 func (a *eventApplier) applyBatch(ctx context.Context, batch writeBatch) ([]*pluginv1.WatchSyncApplyResult, *pluginv1.WatchSyncFault) {
-	a.films.load(ctx)
 	defer a.films.flush(ctx)
 
 	run := &writeRun{

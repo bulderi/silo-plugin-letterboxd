@@ -34,99 +34,11 @@ func newSite(t *testing.T) (*fakesite.Site, *letterboxd.Client) {
 	return site, client
 }
 
-func TestSessionRestoredFromCookies(t *testing.T) {
-	site, first := newSite(t)
-	site.SetPrivate(true)
-	site.SetWatchlist("aA1")
-	ctx := context.Background()
-	first.SetSession(letterboxd.Session{Remember: site.IssueRememberCookie()})
-	second, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	second.SetSession(first.Session())
-	if _, err := second.FirstListPage(ctx, letterboxd.ListWatchlist, site.Username()); err != nil {
-		t.Fatalf("restored session cannot read the private watchlist: %v", err)
-	}
-	site.ExpireSessions()
-	if _, err := second.FirstListPage(ctx, letterboxd.ListWatchlist, site.Username()); !errors.Is(err, letterboxd.ErrForbidden) {
-		t.Fatalf("expired session: err = %v, want ErrForbidden", err)
-	}
-}
-
-func TestWatchlistPages(t *testing.T) {
+func TestClientInputValidation(t *testing.T) {
 	site, client := newSite(t)
-	site.SetPageSize(1)
-	site.SetWatchlist("aA1", "bB2")
 	ctx := context.Background()
 
-	reader := letterboxd.NewListReader(letterboxd.ListWatchlist, "SampleMember")
-	page1, err := reader.ReadPage(ctx, client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reader.Done() || reader.PagesRead() != 1 || len(page1.Films) != 1 || page1.Films[0].LID != "aA1" || page1.Total != 2 {
-		t.Fatalf("after page 1: done=%v pages=%d page=%+v", reader.Done(), reader.PagesRead(), page1)
-	}
-	page2, err := reader.ReadPage(ctx, client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reader.Done() || reader.PagesRead() != 2 || len(page2.Films) != 1 || page2.Films[0].LID != "bB2" {
-		t.Fatalf("after page 2: done=%v pages=%d page=%+v", reader.Done(), reader.PagesRead(), page2)
-	}
-	films, err := reader.Films()
-	if err != nil || len(films) != 2 || films[0].LID != "aA1" || films[1].LID != "bB2" {
-		t.Fatalf("films = %+v, %v", films, err)
-	}
-}
-
-func TestWatchlistErrors(t *testing.T) {
-	site, client := newSite(t)
-	site.SetWatchlist("aA1")
-	ctx := context.Background()
-	path := letterboxd.ListPath(letterboxd.ListWatchlist, site.Username())
-
-	site.SetPrivate(true)
-	if _, err := client.FirstListPage(ctx, letterboxd.ListWatchlist, site.Username()); !errors.Is(err, letterboxd.ErrForbidden) {
-		t.Errorf("private: err = %v, want ErrForbidden", err)
-	}
-	site.SetPrivate(false)
-	if _, err := client.FirstListPage(ctx, letterboxd.ListWatchlist, "nobody"); !errors.Is(err, letterboxd.ErrNotFound) {
-		t.Errorf("missing: err = %v, want ErrNotFound", err)
-	}
-	site.Challenge(path, true)
-	if _, err := client.FirstListPage(ctx, letterboxd.ListWatchlist, site.Username()); !errors.Is(err, letterboxd.ErrChallenge) {
-		t.Errorf("challenge: err = %v, want ErrChallenge", err)
-	}
-	site.Challenge(path, false)
-	site.RateLimit(path, true)
-	var rl *letterboxd.RateLimitError
-	if _, err := client.FirstListPage(ctx, letterboxd.ListWatchlist, site.Username()); !errors.As(err, &rl) || rl.RetryAfter != 2*time.Minute {
-		t.Errorf("rate limit: err = %v", err)
-	}
-
-	// A foreign pagination link in HTML must fail closed on page 2.
-	foreignNext := strings.Replace(string(fixture(t, "watchlist_page1.html")),
-		"/samplemember/watchlist/page/2/", "https://example.com/x/", 1)
-	badClient := clientServing(t, map[string][]byte{"/samplemember/watchlist/": []byte(foreignNext)})
-	if _, err := badClient.ReadList(ctx, letterboxd.ListWatchlist, "samplemember"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
-		t.Errorf("foreign next path: err = %v, want ErrUnexpectedPage", err)
-	}
-}
-
-func TestFilmByExternalID(t *testing.T) {
-	_, client := newSite(t)
-	ctx := context.Background()
-	film, err := client.FilmByExternalID(ctx, "tmdb", "5550001")
-	if err != nil || film.LID != "aA1" || film.Slug != "the-quiet-harbor" || film.IMDbID != "tt5550001" {
-		t.Fatalf("tmdb: %+v, %v", film, err)
-	}
-	film, err = client.FilmByExternalID(ctx, "imdb", "tt5550001")
-	if err != nil || film.LID != "aA1" {
-		t.Fatalf("imdb: %+v, %v", film, err)
-	}
-	for _, id := range []string{"404", "../sign-in", ""} {
+	for _, id := range []string{"../sign-in", ""} {
 		if _, err := client.FilmByExternalID(ctx, "tmdb", id); !errors.Is(err, letterboxd.ErrNotFound) {
 			t.Errorf("tmdb %q: err = %v, want ErrNotFound", id, err)
 		}
@@ -134,47 +46,12 @@ func TestFilmByExternalID(t *testing.T) {
 	if _, err := client.FilmByExternalID(ctx, "tvdb", "1"); err == nil {
 		t.Error("tvdb accepted")
 	}
-}
-
-func TestSetInWatchlist(t *testing.T) {
-	site, client := newSite(t)
-	ctx := context.Background()
 	client.SetSession(letterboxd.Session{Remember: site.IssueRememberCookie()})
-	if err := client.SetInWatchlist(ctx, "aA1", "the-quiet-harbor", true); err != nil {
-		t.Fatal(err)
-	}
-	if got := site.Watchlist(); len(got) != 1 || got[0] != "aA1" {
-		t.Fatalf("watchlist = %v", got)
-	}
-	before := client.Session().Current
-	site.RotateSessionOnWrite(true)
-	if err := client.SetInWatchlist(ctx, "aA1", "", false); err != nil {
-		t.Fatal(err)
-	}
-	if got := site.Watchlist(); len(got) != 0 {
-		t.Fatalf("watchlist = %v, want empty", got)
-	}
-	if after := client.Session().Current; after == before || after == "" {
-		t.Fatalf("session not rotated: before %q after %q", before, after)
-	}
-	// The rotated session keeps working.
-	if err := client.SetInWatchlist(ctx, "bB2", "", true); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestSetInWatchlistErrors(t *testing.T) {
-	site, client := newSite(t)
-	ctx := context.Background()
-	if err := client.SetInWatchlist(ctx, "aA1", "", true); !errors.Is(err, letterboxd.ErrSignedOut) {
-		t.Fatalf("signed out: err = %v, want ErrSignedOut (Letterboxd's 403 is not a challenge)", err)
-	}
-	client.SetSession(letterboxd.Session{Remember: site.IssueRememberCookie()})
-	if err := client.SetInWatchlist(ctx, "nOpe", "", true); !errors.Is(err, letterboxd.ErrNotFound) {
-		t.Fatalf("unknown film: err = %v, want ErrNotFound", err)
-	}
 	if err := client.SetInWatchlist(ctx, "../x", "", true); err == nil {
 		t.Fatal("invalid LID accepted")
+	}
+	if n := len(site.Requests()); n != 0 {
+		t.Fatalf("invalid inputs sent %d requests, want 0", n)
 	}
 }
 
@@ -243,14 +120,11 @@ func TestUnknownListKind(t *testing.T) {
 	if path := letterboxd.ListPath(unknown, site.Username()); path != "" {
 		t.Errorf("path = %q, want none", path)
 	}
-	if _, err := client.FirstListPage(context.Background(), unknown, site.Username()); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
-		t.Errorf("FirstListPage err = %v, want ErrUnexpectedPage", err)
+	if _, err := client.ListPage(context.Background(), unknown, "/samplemember/watchlist/"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
+		t.Errorf("ListPage err = %v, want ErrUnexpectedPage", err)
 	}
 	if _, err := client.ReadList(context.Background(), unknown, site.Username()); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
 		t.Errorf("ReadList err = %v, want ErrUnexpectedPage", err)
-	}
-	if _, err := letterboxd.NewListReader(unknown, site.Username()).Films(); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
-		t.Errorf("ListReader.Films err = %v, want ErrUnexpectedPage", err)
 	}
 	if got := unknown.String(); got != "list 99" {
 		t.Errorf("String() = %q", got)
@@ -277,22 +151,6 @@ func TestRelationIsRewatch(t *testing.T) {
 		if got := (letterboxd.Relation{Earliest: tc.earliest}).IsRewatch(day); got != tc.want {
 			t.Errorf("%s: IsRewatch(%v) = %v, want %v", tc.name, day, got, tc.want)
 		}
-	}
-}
-
-func TestReadListAndFirstListPage(t *testing.T) {
-	site, client := newSite(t)
-	site.SetPageSize(1)
-	site.SetWatchlist("aA1", "bB2")
-	ctx := context.Background()
-
-	first, err := client.FirstListPage(ctx, letterboxd.ListWatchlist, site.Username())
-	if err != nil || len(first.Films) != 1 || first.Films[0].LID != "aA1" || first.Total != 2 {
-		t.Fatalf("FirstListPage = %+v, %v", first, err)
-	}
-	all, err := client.ReadList(ctx, letterboxd.ListWatchlist, site.Username())
-	if err != nil || len(all) != 2 || all[0].LID != "aA1" || all[1].LID != "bB2" {
-		t.Fatalf("ReadList = %+v, %v", all, err)
 	}
 }
 
@@ -430,47 +288,15 @@ func TestFilmRelationValidation(t *testing.T) {
 	}
 }
 
-func TestListReaderInvariants(t *testing.T) {
+func TestReadListPaginationGuards(t *testing.T) {
 	ctx := context.Background()
 
-	// Premature Films fails; a failed ReadPage leaves the reader unchanged so
-	// retrying the same page completes the read.
-	site, client := newSite(t)
-	site.SetPageSize(1)
-	site.SetWatchlist("aA1", "bB2")
-	reader := letterboxd.NewListReader(letterboxd.ListWatchlist, site.Username())
-	if _, err := reader.Films(); err == nil {
-		t.Fatal("Films() before reading pages succeeded")
-	}
-	if _, err := reader.ReadPage(ctx, client); err != nil {
-		t.Fatal(err)
-	}
-	page2 := letterboxd.ListPath(letterboxd.ListWatchlist, site.Username()) + "page/2/"
-	site.Challenge(page2, true)
-	if _, err := reader.ReadPage(ctx, client); !errors.Is(err, letterboxd.ErrChallenge) {
-		t.Fatalf("challenged page 2 = %v, want ErrChallenge", err)
-	}
-	site.Challenge(page2, false)
-	if _, err := reader.ReadPage(ctx, client); err != nil {
-		t.Fatalf("retry page 2 = %v", err)
-	}
-	films, err := reader.Films()
-	if err != nil || len(films) != 2 {
-		t.Fatalf("films after retry = %+v, %v", films, err)
-	}
-
-	// StopWhen ends early and skips the entry-count check in Films.
-	early := letterboxd.NewListReader(letterboxd.ListWatchlist, site.Username())
-	early.StopWhen(func(letterboxd.ListPage) bool { return true })
-	if _, err := early.ReadPage(ctx, client); err != nil {
-		t.Fatal(err)
-	}
-	if !early.Done() {
-		t.Fatal("StopWhen did not end the reader")
-	}
-	partial, err := early.Films()
-	if err != nil || len(partial) != 1 {
-		t.Fatalf("early Films = %+v, %v", partial, err)
+	// Foreign pagination link in HTML fails closed.
+	foreignNext := strings.Replace(string(fixture(t, "watchlist_page1.html")),
+		"/samplemember/watchlist/page/2/", "https://example.com/x/", 1)
+	badClient := clientServing(t, map[string][]byte{"/samplemember/watchlist/": []byte(foreignNext)})
+	if _, err := badClient.ReadList(ctx, letterboxd.ListWatchlist, "samplemember"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
+		t.Errorf("foreign next path: err = %v, want ErrUnexpectedPage", err)
 	}
 
 	// Cyclic pagination stops instead of looping forever.
@@ -479,6 +305,42 @@ func TestListReaderInvariants(t *testing.T) {
 	loopClient := clientServing(t, map[string][]byte{"/samplemember/watchlist/": []byte(loopPage)})
 	if _, err := loopClient.ReadList(ctx, letterboxd.ListWatchlist, "samplemember"); err == nil || !strings.Contains(err.Error(), "did not end") {
 		t.Fatalf("cyclic pagination = %v, want pagination error", err)
+	}
+
+	// Entry count mismatch fails closed with ErrIncompleteList.
+	site, client := newSite(t)
+	site.SetWatchlist("aA1", "bB2")
+	site.ReportCount(5)
+	if _, err := client.ReadList(ctx, letterboxd.ListWatchlist, site.Username()); !errors.Is(err, letterboxd.ErrIncompleteList) {
+		t.Fatalf("incomplete list = %v, want ErrIncompleteList", err)
+	}
+}
+
+func TestUnauthorizedStatusMapping(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "com.xk72.webparts.csrf", Value: "csrf-1", Path: "/"})
+		if r.URL.Path == "/" {
+			_, _ = w.Write(fixture(t, "home_signed_out.html"))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var statusErr *letterboxd.StatusError
+	if _, err := client.Film(ctx, "the-quiet-harbor"); !errors.As(err, &statusErr) || statusErr.Status != http.StatusUnauthorized {
+		t.Fatalf("HTML 401 = %v, want *StatusError 401", err)
+	}
+	if _, err := client.GetLogEntry(ctx, "e1"); !errors.Is(err, letterboxd.ErrForbidden) {
+		t.Fatalf("JSON GET 401 = %v, want ErrForbidden", err)
+	}
+	if err := client.SetInWatchlist(ctx, "aA1", "", true); !errors.Is(err, letterboxd.ErrSignedOut) {
+		t.Fatalf("JSON PATCH 401 = %v, want ErrSignedOut", err)
 	}
 }
 

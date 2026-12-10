@@ -1,7 +1,8 @@
-package provider
+package provider_test
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
+	"github.com/bulderi/silo-plugin-letterboxd/provider"
 )
 
 const (
@@ -236,7 +238,7 @@ func TestRatingWriteWithDeadCookie(t *testing.T) {
 
 // A page token from a watchlist traversal cannot continue a ratings read.
 func TestRatingsTraversalRefusesWatchlistToken(t *testing.T) {
-	h := newHarness(t, func(o *Options) { o.PageBudget = 1 })
+	h := newHarness(t, func(o *provider.Options) { o.PageBudget = 1 })
 	h.site.SetWatchlist("aA1", "bB2", "cC3")
 	h.connectCookie()
 	watchlist := []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST}
@@ -257,7 +259,7 @@ func TestRatingsTraversalRefusesWatchlistToken(t *testing.T) {
 // sync, goes to Letterboxd rather than being overwritten by Silo's.
 func TestRatingsCarryTheReadTime(t *testing.T) {
 	readAt := time.Date(2026, 11, 18, 9, 30, 0, 0, time.UTC)
-	h := newHarness(t, func(o *Options) { o.Now = func() time.Time { return readAt } })
+	h := newHarness(t, func(o *provider.Options) { o.Now = func() time.Time { return readAt } })
 	h.site.SetRatings(fakesite.Rating{LID: "aA1", Rating: 7}, fakesite.Rating{LID: "bB2", Rating: 9})
 	h.connectCookie()
 	items, _, _, fault := h.listKind(kindRating)
@@ -295,7 +297,7 @@ func TestSetRatingWithFrontPageChallenged(t *testing.T) {
 // back to the Cloudflare-challenged front page.
 func TestKnownKeyKeepsSlugPastCacheTTL(t *testing.T) {
 	clock := newManualClock(time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC))
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now })
 	h.site.SetWatchlist("aA1")
 	h.connectCookie()
 	if _, _, fault := h.listAll(); fault != nil {
@@ -309,5 +311,24 @@ func TestKnownKeyKeepsSlugPastCacheTTL(t *testing.T) {
 	}
 	if got := h.site.Ratings()["aA1"]; got != 8 {
 		t.Fatalf("Letterboxd holds %d, want 8", got)
+	}
+}
+
+// A 403 on page 2 of ratings (consistent with watchlist) asks for a new cookie.
+func TestRatingsForbiddenOnPage2AsksForNewCookie(t *testing.T) {
+	h := newHarness(t)
+	h.site.SetPageSize(1)
+	h.site.SetRatings(fakesite.Rating{LID: "aA1", Rating: 7}, fakesite.Rating{LID: "bB2", Rating: 9})
+	h.connectCookie()
+	h.site.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if strings.HasSuffix(r.URL.Path, "/page/2/") {
+			h.site.WriteForbidden(w)
+			return true
+		}
+		return false
+	})
+	items, _, _, fault := h.listKind(kindRating)
+	if fault.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL || len(items) != 0 {
+		t.Fatalf("items=%v fault=%v, want INVALID_CREDENTIAL and no items", keys(items), fault)
 	}
 }

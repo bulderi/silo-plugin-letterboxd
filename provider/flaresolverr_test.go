@@ -1,4 +1,4 @@
-package provider
+package provider_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
+	"github.com/bulderi/silo-plugin-letterboxd/provider"
 )
 
 // newSolvingHarness is a harness whose provider loads challenged public
@@ -23,11 +24,11 @@ func newSolvingHarness(t *testing.T) *harness {
 
 func (h *harness) configureSolver(url string) {
 	h.t.Helper()
-	value, err := structpb.NewStruct(map[string]any{SettingFlareSolverrURL: url})
+	value, err := structpb.NewStruct(map[string]any{provider.SettingFlareSolverrURL: url})
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	if err := h.p.Configure(context.Background(), []*pluginv1.ConfigEntry{{Key: SettingFlareSolverr, Value: value}}); err != nil {
+	if err := h.p.Configure(context.Background(), []*pluginv1.ConfigEntry{{Key: provider.SettingFlareSolverr, Value: value}}); err != nil {
 		h.t.Fatal(err)
 	}
 }

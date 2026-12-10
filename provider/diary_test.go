@@ -1,9 +1,9 @@
-package provider
+package provider_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,11 +13,16 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
+	"github.com/bulderi/silo-plugin-letterboxd/provider"
 )
 
 const (
 	kindWatched   = pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHED
 	opMarkWatched = pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED
+
+	diaryGrace       = 24 * time.Hour
+	diaryEntryWindow = 7 * 24 * time.Hour
+	maxLoggedEntries = 200
 )
 
 // stockholm is a fixed UTC+1 zone, so tests do not depend on the machine's.
@@ -27,13 +32,13 @@ var stockholm = time.FixedZone("UTC+1", 60*60)
 var diaryNow = time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
 
 // newDiaryHarness is a harness whose connection has diary logging on.
-func newDiaryHarness(t *testing.T, opts ...func(*Options)) *harness {
+func newDiaryHarness(t *testing.T, opts ...func(*provider.Options)) *harness {
 	t.Helper()
-	h := newHarness(t, append([]func(*Options){func(o *Options) {
+	h := newHarness(t, append([]func(*provider.Options){func(o *provider.Options) {
 		o.Location = stockholm
 		o.Now = func() time.Time { return diaryNow }
 	}}, opts...)...)
-	h.settings = map[string]string{SettingLogPlays: "true"}
+	h.settings = map[string]string{provider.SettingLogPlays: "true"}
 	return h
 }
 
@@ -195,7 +200,7 @@ func TestDiaryStartSurvivesRestartAndIsPerAccount(t *testing.T) {
 	h.apply(playEvent("first", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)))
 
 	later := diaryNow.Add(48 * time.Hour)
-	restarted := New(Options{BaseURL: h.site.URL, Store: h.store, Location: stockholm, Now: func() time.Time { return later }})
+	restarted := provider.New(provider.Options{BaseURL: h.site.URL, Store: h.store, Location: stockholm, Now: func() time.Time { return later }})
 	h.p = restarted
 	h.connectCookie() // a new cookie for the same account
 	resp := h.apply(playEvent("between", map[string]string{"tmdb": "5550002"}, diaryNow.Add(24*time.Hour)))
@@ -209,9 +214,9 @@ func TestDiaryStartSurvivesRestartAndIsPerAccount(t *testing.T) {
 	otherCtx := &pluginv1.WatchSyncAuthenticatedContext{
 		Credentials: &pluginv1.WatchSyncCredentials{
 			AccessToken:      "other-cookie",
-			SecretAttributes: map[string]string{attrUsername: "someoneelse"},
+			SecretAttributes: map[string]string{"username": "someoneelse"},
 		},
-		ConnectionSettings: map[string]string{SettingLogPlays: "true"},
+		ConnectionSettings: map[string]string{provider.SettingLogPlays: "true"},
 	}
 	otherResp, err := restarted.ApplyEvents(context.Background(), &pluginv1.WatchSyncApplyEventsRequest{
 		Context: otherCtx,
@@ -225,7 +230,7 @@ func TestDiaryStartSurvivesRestartAndIsPerAccount(t *testing.T) {
 // An unreadable start is retried, never replaced, so a store outage cannot
 // drop plays.
 func TestDiaryStartUnreadableRetries(t *testing.T) {
-	h := newDiaryHarness(t, func(o *Options) { o.Store = &failingStore{memStore: newMemStore(), failing: true} })
+	h := newDiaryHarness(t, func(o *provider.Options) { o.Store = &failingStore{memStore: newMemStore(), failing: true} })
 	h.connectCookie()
 	resp := h.apply(playEvent("play", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)))
 	r := resp.GetResults()[0]
@@ -284,10 +289,10 @@ func TestDiaryStartIsReadOnce(t *testing.T) {
 		playEvent("second", map[string]string{"tmdb": "5550002"}, diaryNow.Add(2*time.Hour)),
 		playEvent("third", map[string]string{"tmdb": "5550003"}, diaryNow.Add(3*time.Hour)),
 	)
-	if n := h.store.keyReads[accountsKey]; n != 1 {
+	if n := h.store.keyReads["accounts"]; n != 1 {
 		t.Fatalf("the start was read %d times for three plays, want 1", n)
 	}
-	if _, ok := h.store.values[accountsKey]; !ok {
+	if _, ok := h.store.values["accounts"]; !ok {
 		t.Fatal("the start was not stored")
 	}
 }
@@ -301,7 +306,7 @@ func TestDiaryLoggingIsOffUnlessTurnedOn(t *testing.T) {
 	ids := map[string]string{"tmdb": "5550001"}
 	for name, settings := range map[string]map[string]string{
 		"host without settings": nil,
-		"default":               {SettingLogPlays: "false"},
+		"default":               {provider.SettingLogPlays: "false"},
 	} {
 		h.settings = settings
 		resp := h.apply(playEvent(name, ids, diaryNow.Add(time.Hour)))
@@ -312,11 +317,11 @@ func TestDiaryLoggingIsOffUnlessTurnedOn(t *testing.T) {
 	if n := h.site.Logs(); n != 0 || h.site.CountRequests("GET /samplemember/diary/") != 0 {
 		t.Fatalf("logged %d entries or read the diary with logging off", n)
 	}
-	if _, ok := h.store.values[accountsKey]; ok {
+	if _, ok := h.store.values["accounts"]; ok {
 		t.Fatal("the start was recorded while logging was off")
 	}
 
-	h.settings = map[string]string{SettingLogPlays: "true"}
+	h.settings = map[string]string{provider.SettingLogPlays: "true"}
 	resp := h.apply(
 		playEvent("old", map[string]string{"tmdb": "5550002"}, diaryNow.Add(-30*24*time.Hour)),
 		playEvent("new", map[string]string{"tmdb": "5550003"}, diaryNow.Add(2*time.Hour)),
@@ -392,7 +397,14 @@ func TestRewatchCheckFailures(t *testing.T) {
 	}
 
 	h.site.RateLimit("/s/check-viewingable-relation", false)
-	h.site.BreakRelation(true)
+	h.site.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/s/check-viewingable-relation" {
+			w.Header().Set("content-type", "text/html; charset=UTF-8")
+			_, _ = io.WriteString(w, "<html>maintenance</html>")
+			return true
+		}
+		return false
+	})
 	resp = h.apply(playEvent("broken", map[string]string{"tmdb": "5550002"}, at))
 	if got := statuses(resp)["broken"]; got != statusApplied {
 		t.Fatalf("broken check: %v, want APPLIED", got)
@@ -402,8 +414,13 @@ func TestRewatchCheckFailures(t *testing.T) {
 	}
 
 	// A refused check does not fail the connection: the write decides.
-	h.site.BreakRelation(false)
-	h.site.RelationStatus(http.StatusForbidden)
+	h.site.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/s/check-viewingable-relation" {
+			w.WriteHeader(http.StatusForbidden)
+			return true
+		}
+		return false
+	})
 	resp = h.apply(playEvent("refused", map[string]string{"tmdb": "5550002"}, at.Add(48*time.Hour)))
 	if resp.GetFault() != nil || statuses(resp)["refused"] != statusApplied {
 		t.Fatalf("refused check: %v", resp)
@@ -417,33 +434,32 @@ func TestRewatchCheckFailures(t *testing.T) {
 // for it, and the UID is persisted so later plays and restarts reuse it.
 func TestRewatchCheckFillsAMissingUID(t *testing.T) {
 	h := newDiaryHarness(t)
+	h.site.SetWatchlist("bB2")
 	h.site.SetDiary(fakesite.DiaryEntry{LID: "bB2", Date: "2024-05-01"})
 	h.connectCookie()
-	raw, err := json.Marshal(shardFile{
-		Version: cacheSchemaVersion,
-		Films: map[string]cachedFilm{
-			"bB2": {LID: "bB2", Slug: "northern-lights-2021", Title: "Northern Lights", Year: 2021,
-				TMDBID: "5550002", TMDBType: "movie", CheckedAt: diaryNow.Unix()},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
 	}
-	if err := h.store.Write(context.Background(), fmt.Sprintf(cacheShardKeyFmt, shardOf("bB2")), raw); err != nil {
-		t.Fatal(err)
+	// Strip the cached UID from persisted shard JSON to simulate a pre-v0.5.0 entry.
+	for k, v := range h.store.values {
+		if strings.HasPrefix(k, "films/") {
+			h.store.values[k] = []byte(strings.ReplaceAll(string(v), `"u":"film:bB2",`, ""))
+		}
 	}
+	h.p = provider.New(provider.Options{BaseURL: h.site.URL, Store: h.store, Location: stockholm, Now: func() time.Time { return diaryNow }})
+	before := h.site.CountRequests("GET /film/northern-lights-2021/")
 	at := diaryNow.Add(time.Hour)
 	h.apply(playEvent("old-cache", map[string]string{"tmdb": "5550002"}, at))
 	if entry, ok := entryOn(h.site.Diary(), "bB2", "2026-11-16"); !ok || !entry.Rewatch {
 		t.Fatalf("entry %+v (found %v), want a rewatch", entry, ok)
 	}
 	// Restarting from host state must keep the backfilled UID without re-reading the film page.
-	h.p = New(Options{BaseURL: h.site.URL, Store: h.store, Location: stockholm, Now: func() time.Time { return diaryNow }})
+	h.p = provider.New(provider.Options{BaseURL: h.site.URL, Store: h.store, Location: stockholm, Now: func() time.Time { return diaryNow }})
 	h.apply(playEvent("cached", map[string]string{"tmdb": "5550002"}, at.Add(48*time.Hour)))
 	if entry, ok := entryOn(h.site.Diary(), "bB2", "2026-11-18"); !ok || !entry.Rewatch {
 		t.Fatalf("second entry %+v (found %v), want a rewatch", entry, ok)
 	}
-	if n := h.site.CountRequests("GET /film/northern-lights-2021/"); n != 1 {
+	if n := h.site.CountRequests("GET /film/northern-lights-2021/") - before; n != 1 {
 		t.Fatalf("film page read %d times, want once", n)
 	}
 }
@@ -452,7 +468,7 @@ func TestRewatchCheckFillsAMissingUID(t *testing.T) {
 // keeps at most maxLoggedEntries, so the stored state stays small.
 func TestLoggedEntriesPruneByAgeAndCap(t *testing.T) {
 	clock := newManualClock(diaryNow)
-	h := newDiaryHarness(t, func(o *Options) { o.Now = clock.Now })
+	h := newDiaryHarness(t, func(o *provider.Options) { o.Now = clock.Now })
 	lids := manyFilms(h, maxLoggedEntries+6)
 	h.connectCookie()
 
@@ -507,11 +523,20 @@ func TestLoggedEntriesPruneByAgeAndCap(t *testing.T) {
 // live cookie retries the play as TEMPORARY instead of PERMISSION_DENIED.
 func TestDiaryDayForbiddenVerifiesCookie(t *testing.T) {
 	dayPath := "/samplemember/diary/films/for/2026/11/16/"
+	forbidDay := func(h *harness) {
+		h.site.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == dayPath {
+				h.site.WriteForbidden(w)
+				return true
+			}
+			return false
+		})
+	}
 	t.Run("dead cookie", func(t *testing.T) {
 		h := newDiaryHarness(t)
 		h.connectCookie()
 		h.site.ExpireSessions()
-		h.site.Forbid(dayPath, true)
+		forbidDay(h)
 		resp := h.apply(playEvent("play", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)))
 		if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
 			t.Fatalf("resp = %v, want INVALID_CREDENTIAL", resp)
@@ -523,7 +548,7 @@ func TestDiaryDayForbiddenVerifiesCookie(t *testing.T) {
 	t.Run("live cookie", func(t *testing.T) {
 		h := newDiaryHarness(t)
 		h.connectCookie()
-		h.site.Forbid(dayPath, true)
+		forbidDay(h)
 		resp := h.apply(playEvent("play", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)))
 		if resp.GetFault() != nil || len(resp.GetResults()) != 1 {
 			t.Fatalf("resp = %v, want per-event RETRY without batch fault", resp)

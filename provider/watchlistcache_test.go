@@ -1,9 +1,11 @@
-package provider
+package provider_test
 
 import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bulderi/silo-plugin-letterboxd/provider"
 )
 
 func (h *harness) watchlistPagesRead() int {
@@ -16,7 +18,7 @@ func (h *harness) watchlistPagesRead() int {
 // whole list in Letterboxd's order.
 func TestUnchangedWatchlistReadsOnePage(t *testing.T) {
 	clock := newManualClock(time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC))
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now })
 	h.site.SetPageSize(2)
 	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4", "gG7")
 	h.connectCookie()
@@ -46,7 +48,7 @@ func TestUnchangedWatchlistReadsOnePage(t *testing.T) {
 	h.site.SetWatchlist("cC3", "aA1", "bB2", "dD4") // removed from the last page: count changes
 	read(2, "letterboxd:cC3,letterboxd:aA1,letterboxd:bB2,letterboxd:dD4")
 
-	clock.Add(watchlistFullEvery)
+	clock.Add(24 * time.Hour)
 	read(2, "letterboxd:cC3,letterboxd:aA1,letterboxd:bB2,letterboxd:dD4")
 }
 
@@ -58,14 +60,14 @@ func TestWatchlistSnapshotStore(t *testing.T) {
 	h.site.SetWatchlist("aA1", "bB2", "cC3")
 	h.connectCookie()
 	h.listAll()
-	h.p = New(Options{BaseURL: h.site.URL, Store: h.store})
+	h.p = provider.New(provider.Options{BaseURL: h.site.URL, Store: h.store})
 	before := h.watchlistPagesRead()
 	h.listAll()
 	if n := h.watchlistPagesRead() - before; n != 1 {
 		t.Fatalf("after a restart read %d pages, want 1", n)
 	}
 
-	broken := newHarness(t, func(o *Options) { o.Store = &failingStore{memStore: newMemStore(), failing: true} })
+	broken := newHarness(t, func(o *provider.Options) { o.Store = &failingStore{memStore: newMemStore(), failing: true} })
 	broken.site.SetPageSize(2)
 	broken.site.SetWatchlist("aA1", "bB2", "cC3")
 	broken.connectCookie()

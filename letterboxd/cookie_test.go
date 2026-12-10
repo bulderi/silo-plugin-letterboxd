@@ -98,20 +98,32 @@ func TestIsSignedInAsIgnoresCase(t *testing.T) {
 
 func TestSessionCanWrite(t *testing.T) {
 	site := fakesite.New(t)
+	site.AddFilms(quietHarbor)
+	site.Challenge("/", true) // front page challenged; film slug avoids it
 	c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.SetSession(letterboxd.Session{Remember: site.IssueRememberCookie()})
-	if ok, err := c.SessionCanWrite(context.Background()); err != nil || !ok {
+	if ok, err := c.SessionCanWrite(context.Background(), quietHarbor.Slug); err != nil || !ok {
 		t.Fatalf("live cookie: %v, %v", ok, err)
 	}
 	site.ExpireSessions()
-	if ok, err := c.SessionCanWrite(context.Background()); err != nil || ok {
+	if ok, err := c.SessionCanWrite(context.Background(), quietHarbor.Slug); err != nil || ok {
 		t.Fatalf("dead cookie: %v, %v", ok, err)
 	}
 	if len(site.Watchlist()) != 0 {
 		t.Fatalf("the check changed the watchlist: %v", site.Watchlist())
+	}
+	// Missing film page falls back to the front page rather than misreporting
+	// ErrNotFound as a live session.
+	site.Challenge("/", false)
+	fresh, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := fresh.SessionCanWrite(context.Background(), "missing-slug"); err != nil || ok {
+		t.Fatalf("dead cookie with missing slug: %v, %v; want false, nil", ok, err)
 	}
 }
 

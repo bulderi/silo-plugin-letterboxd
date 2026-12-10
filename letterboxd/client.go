@@ -5,6 +5,7 @@
 package letterboxd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,6 +36,8 @@ const (
 	rememberCookie = "letterboxd.user"
 
 	maxBodyBytes = 8 << 20
+	// maxListPages bounds a read if pagination ever loops.
+	maxListPages = 1000
 )
 
 var (
@@ -48,6 +51,21 @@ var (
 	ErrForbidden = errors.New("letterboxd denied access to the page")
 	// ErrSignedOut means the session is not (or no longer) signed in.
 	ErrSignedOut = errors.New("letterboxd session is not signed in")
+	// ErrIncompleteList means the pages read do not add up to the entry count
+	// the site reported, for example because the list changed mid-read.
+	ErrIncompleteList = errors.New("letterboxd list pages do not add up to its entry count")
+)
+
+// ListKind is a member list the plugin reads.
+type ListKind int
+
+const (
+	// ListWatchlist is the member's watchlist, newest first.
+	ListWatchlist ListKind = iota
+	// ListRatings is every film the member has rated, with the rating.
+	ListRatings
+	// ListDiary is every diary entry, newest first, with its date.
+	ListDiary
 )
 
 // RateLimitError is a 429 answer.
@@ -251,8 +269,18 @@ func (c *Client) IsSignedInAs(ctx context.Context, username string) (bool, error
 // SessionCanWrite reports whether the site accepts writes from this session,
 // without changing anything: it asks that a film that cannot exist not be on
 // the watchlist. The site answers 404 to a live session and 403 to a dead one.
-func (c *Client) SessionCanWrite(ctx context.Context) (bool, error) {
-	switch err := c.SetInWatchlist(ctx, probeLID, "", false); {
+// When filmSlug is non-empty and the jar has no CSRF cookie yet, CSRF is
+// loaded from that film's page rather than the front page, falling back to the
+// front page if that film page answers 404.
+func (c *Client) SessionCanWrite(ctx context.Context, filmSlug string) (bool, error) {
+	if filmSlug != "" && c.cookie(csrfCookie) == "" {
+		if err := c.loadCSRFCookie(ctx, filmSlug); errors.Is(err, ErrNotFound) {
+			filmSlug = ""
+		} else if err != nil {
+			return false, err
+		}
+	}
+	switch err := c.SetInWatchlist(ctx, probeLID, filmSlug, false); {
 	case err == nil, errors.Is(err, ErrNotFound):
 		return true, nil
 	case errors.Is(err, ErrSignedOut):
@@ -350,43 +378,61 @@ func DiaryDayPath(username string, day time.Time) string {
 	return memberPath(username) + day.Format("/diary/films/for/2006/01/02/")
 }
 
-// FirstListPage loads the first page of a member's list. A private list read
+// ListPage loads one page of a member's list at path. A private list read
 // without a valid session is ErrForbidden. A challenged ratings or diary page
 // is loaded through FlareSolverr when one is set; a watchlist page is not.
-func (c *Client) FirstListPage(ctx context.Context, kind ListKind, username string) (ListPage, error) {
-	return c.readListPage(ctx, kind, ListPath(kind, username))
+func (c *Client) ListPage(ctx context.Context, kind ListKind, path string) (ListPage, error) {
+	list, ok := lists[kind]
+	if !ok {
+		return ListPage{}, fmt.Errorf("%s: %w", kind, ErrUnexpectedPage)
+	}
+	return c.fetchListPage(ctx, list.name, path, list.solvable, list.parse)
 }
 
 // ReadList reads every page of a member's list in the site's order and checks
 // that the films read match the entry count reported by the first page.
 func (c *Client) ReadList(ctx context.Context, kind ListKind, username string) ([]Poster, error) {
-	if _, ok := lists[kind]; !ok {
+	next := ListPath(kind, username)
+	if next == "" {
 		return nil, fmt.Errorf("%s: %w", kind, ErrUnexpectedPage)
 	}
-	reader := NewListReader(kind, username)
-	for !reader.Done() {
-		if _, err := reader.ReadPage(ctx, c); err != nil {
+	seenPaths := map[string]bool{}
+	seenEntries := map[string]bool{}
+	var films []Poster
+	total := -1
+	for pages := 0; next != ""; pages++ {
+		if pages >= maxListPages || seenPaths[next] {
+			return nil, errors.New("letterboxd list pagination did not end")
+		}
+		page, err := c.ListPage(ctx, kind, next)
+		if err != nil {
 			return nil, err
 		}
+		if pages == 0 {
+			total = page.Total
+		}
+		seenPaths[next] = true
+		for _, film := range page.Films {
+			key := film.LID
+			if kind == ListDiary {
+				key = film.ViewingID
+			}
+			if !seenEntries[key] {
+				seenEntries[key] = true
+				films = append(films, film)
+			}
+		}
+		next = page.NextPath
 	}
-	return reader.Films()
+	if total >= 0 && len(films) != total {
+		return nil, fmt.Errorf("read %d films, site reports %d: %w", len(films), total, ErrIncompleteList)
+	}
+	return films, nil
 }
 
-func (c *Client) readListPage(ctx context.Context, kind ListKind, path string) (ListPage, error) {
-	list, ok := lists[kind]
-	if !ok {
-		return ListPage{}, fmt.Errorf("%s: %w", kind, ErrUnexpectedPage)
-	}
-	return c.listPage(ctx, kind, path, list.solvable)
-}
-
-func (c *Client) listPage(ctx context.Context, kind ListKind, path string, solvable bool) (ListPage, error) {
-	list, ok := lists[kind]
-	if !ok {
-		return ListPage{}, fmt.Errorf("%s: %w", kind, ErrUnexpectedPage)
-	}
+func (c *Client) fetchListPage(ctx context.Context, name, path string, solvable bool, parse func([]byte) (ListPage, error)) (ListPage, error) {
 	if !strings.HasPrefix(path, "/") || strings.Contains(path, "//") {
-		return ListPage{}, fmt.Errorf("%s path %q: %w", list.name, path, ErrUnexpectedPage)
+		return ListPage{}, fmt.Errorf("%s path %q: %w", name, path, ErrUnexpectedPage)
 	}
 	get := c.get
 	if solvable {
@@ -396,9 +442,9 @@ func (c *Client) listPage(ctx context.Context, kind ListKind, path string, solva
 	if err != nil {
 		return ListPage{}, err
 	}
-	page, err := list.parse(resp.body)
+	page, err := parse(resp.body)
 	if err != nil {
-		return ListPage{}, fmt.Errorf("%s %s: %w", list.name, path, err)
+		return ListPage{}, fmt.Errorf("%s %s: %w", name, path, err)
 	}
 	return page, nil
 }
@@ -444,7 +490,7 @@ func (c *Client) FilmByExternalID(ctx context.Context, namespace, id string) (Fi
 // on that date. It never goes through FlareSolverr: signed out, a private
 // entry could be missing, and the play would be logged twice.
 func (c *Client) DiaryHasFilm(ctx context.Context, username, lid string, day time.Time) (bool, error) {
-	page, err := c.listPage(ctx, ListDiary, DiaryDayPath(username, day), false)
+	page, err := c.fetchListPage(ctx, "diary", DiaryDayPath(username, day), false, parseDiaryPage)
 	if err != nil {
 		return false, err
 	}
@@ -658,17 +704,8 @@ func (c *Client) getJSON(ctx context.Context, path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch resp.status {
-	case http.StatusOK:
-		return resp.body, nil
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, ErrForbidden
-	case http.StatusNotFound:
-		return nil, ErrNotFound
-	default:
-		path, _, _ = strings.Cut(path, "?")
-		return nil, &StatusError{Method: http.MethodGet, Path: path, Status: resp.status}
-	}
+	resp, err = checkStatus(http.MethodGet, path, resp, ErrForbidden, true)
+	return resp.body, err
 }
 
 // SetLogEntryRating sets a plain entry's rating (1 to 10, or 0 to clear it),
@@ -768,21 +805,13 @@ func (c *Client) sendJSON(ctx context.Context, method, path, filmSlug, body stri
 	if err != nil {
 		return nil, err
 	}
-	switch resp.status {
-	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
-		return resp.body, nil
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, ErrSignedOut
-	case http.StatusNotFound:
-		return nil, ErrNotFound
-	default:
-		return nil, &StatusError{Method: method, Path: path, Status: resp.status}
-	}
+	resp, err = checkStatus(method, path, resp, ErrSignedOut, true)
+	return resp.body, err
 }
 
 // loadCSRFCookie loads a page so the jar holds a CSRF cookie: the film's own
-// page when the write is about a film, because Cloudflare challenges the
-// front page far more often.
+// page when the write is about a film, because Cloudflare challenges the front
+// page far more often.
 func (c *Client) loadCSRFCookie(ctx context.Context, filmSlug string) error {
 	if filmSlug == "" {
 		return c.Home(ctx)
@@ -813,21 +842,32 @@ func (c *Client) get(ctx context.Context, path string, follow bool) (response, e
 	if err != nil {
 		return response{}, err
 	}
-	return pageResult(path, resp)
+	return checkStatus(http.MethodGet, path, resp, ErrForbidden, false)
 }
 
-// pageResult maps a page's non-200 answer to an error.
-func pageResult(path string, resp response) (response, error) {
+// checkStatus maps non-2xx responses (after challenge/429 classification) to
+// sentinel errors. authErr distinguishes read refusals (ErrForbidden) from
+// write refusals (ErrSignedOut). HTML pages only map 403 to authErr; JSON
+// endpoints also map 401.
+func checkStatus(method, path string, resp response, authErr error, match401 bool) (response, error) {
 	switch resp.status {
 	case http.StatusOK:
 		return resp, nil
+	case http.StatusCreated, http.StatusNoContent:
+		if method != http.MethodGet {
+			return resp, nil
+		}
+	case http.StatusUnauthorized:
+		if match401 {
+			return response{}, authErr
+		}
+	case http.StatusForbidden:
+		return response{}, authErr
 	case http.StatusNotFound:
 		return response{}, ErrNotFound
-	case http.StatusForbidden:
-		return response{}, ErrForbidden
-	default:
-		return response{}, &StatusError{Method: http.MethodGet, Path: path, Status: resp.status}
 	}
+	cleanPath, _, _ := strings.Cut(path, "?")
+	return response{}, &StatusError{Method: method, Path: cleanPath, Status: resp.status}
 }
 
 func (c *Client) send(ctx context.Context, r request) (response, error) {
@@ -919,14 +959,17 @@ func classifyResponse(status int, body []byte, finalPath, retryAfterHeader strin
 	return response{status: status, body: body, path: finalPath}, nil
 }
 
+var (
+	cfChallengeHost  = []byte("challenges.cloudflare.com")
+	cfChallengeTitle = []byte("<title>Just a moment...</title>")
+)
+
 // challengeBody reports whether a page is Cloudflare's interstitial.
 // Cloudflare injects /cdn-cgi/challenge-platform/ into every HTML page,
 // including Letterboxd's own 403 page, so only the interstitial's markers
 // count.
 func challengeBody(body []byte) bool {
-	text := string(body)
-	return strings.Contains(text, "challenges.cloudflare.com") ||
-		strings.Contains(text, "<title>Just a moment...</title>")
+	return bytes.Contains(body, cfChallengeHost) || bytes.Contains(body, cfChallengeTitle)
 }
 
 func retryAfter(value string) time.Duration {

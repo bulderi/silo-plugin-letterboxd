@@ -1,4 +1,4 @@
-package provider
+package provider_test
 
 import (
 	"fmt"
@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
+	"github.com/bulderi/silo-plugin-letterboxd/provider"
 )
 
 // manyFilms registers n linked movies, mLID0 to mLID<n-1>.
@@ -36,7 +37,7 @@ func (h *harness) diaryPagesRead() int {
 // rating reaches Silo with the next full read.
 func TestRatingsCursorReadsOnlyNewPages(t *testing.T) {
 	clock := newManualClock(time.Date(2026, 11, 17, 8, 0, 0, 0, time.UTC))
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now })
 	lids := manyFilms(h, 30)
 	var ratings []fakesite.Rating
 	for i, lid := range lids {
@@ -75,7 +76,7 @@ func TestRatingsCursorReadsOnlyNewPages(t *testing.T) {
 	if short.complete {
 		t.Fatal("a short read claimed to be a snapshot")
 	}
-	clock.Add(fullRatingsEvery)
+	clock.Add(24 * time.Hour)
 	daily := h.listCursor(kindRating, short.cursor)
 	if daily.fault != nil || !daily.complete || len(daily.items) != 29 {
 		t.Fatalf("full read: %d items, complete %v, fault %v", len(daily.items), daily.complete, daily.fault)
@@ -132,7 +133,7 @@ func TestUnreadableCursorMeansFullRead(t *testing.T) {
 // date comes with the weekly full read.
 func TestDiaryCursorReadsOnlyRecentPages(t *testing.T) {
 	clock := newManualClock(diaryNow)
-	h := newDiaryHarness(t, func(o *Options) { o.Now = clock.Now })
+	h := newDiaryHarness(t, func(o *provider.Options) { o.Now = clock.Now })
 	lids := manyFilms(h, 12)
 	var entries []fakesite.DiaryEntry
 	day := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
@@ -167,7 +168,7 @@ func TestDiaryCursorReadsOnlyRecentPages(t *testing.T) {
 		t.Fatalf("read %d diary pages, want 3", n)
 	}
 
-	clock.Add(fullDiaryEvery)
+	clock.Add(7 * 24 * time.Hour)
 	weekly := h.listCursor(kindWatched, recent.cursor)
 	if weekly.fault != nil || !strings.Contains(strings.Join(keys(weekly.items), ","), "letterboxd:bB2") {
 		t.Fatalf("full read = %v, fault %v; want the late entry", keys(weekly.items), weekly.fault)
@@ -179,7 +180,7 @@ func TestDiaryCursorReadsOnlyRecentPages(t *testing.T) {
 // film as unrated.
 func TestRatingsMissingFilmPageSkippedOnlyInShortReads(t *testing.T) {
 	clock := newManualClock(time.Date(2026, 11, 17, 8, 0, 0, 0, time.UTC))
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now })
 	h.site.SetRatings(fakesite.Rating{LID: "aA1", Rating: 7}, fakesite.Rating{LID: "bB2", Rating: 8})
 	h.connectCookie()
 	full := h.listCursor(kindRating, "")
@@ -200,7 +201,7 @@ func TestRatingsMissingFilmPageSkippedOnlyInShortReads(t *testing.T) {
 		t.Errorf("warnings = %q", short.warnings)
 	}
 
-	clock.Add(fullRatingsEvery)
+	clock.Add(24 * time.Hour)
 	if daily := h.listCursor(kindRating, short.cursor); daily.fault == nil || len(daily.items) != 0 {
 		t.Fatalf("full read: %d items, fault %v; want a fault", len(daily.items), daily.fault)
 	}

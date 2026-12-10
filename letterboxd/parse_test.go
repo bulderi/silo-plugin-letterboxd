@@ -69,7 +69,7 @@ func TestReadWatchlistFixtures(t *testing.T) {
 		"/samplemember/watchlist/page/2/": fixture(t, "watchlist_page2.html"),
 	})
 
-	first, err := client.FirstListPage(ctx, letterboxd.ListWatchlist, "samplemember")
+	first, err := client.ListPage(ctx, letterboxd.ListWatchlist, letterboxd.ListPath(letterboxd.ListWatchlist, "samplemember"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestWatchlistPageWithoutGridFails(t *testing.T) {
 	}
 	for name, body := range cases {
 		client := clientServing(t, map[string][]byte{"/samplemember/watchlist/": body})
-		if _, err := client.FirstListPage(ctx, letterboxd.ListWatchlist, "samplemember"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
+		if _, err := client.ListPage(ctx, letterboxd.ListWatchlist, "/samplemember/watchlist/"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
 			t.Errorf("%s: err = %v, want ErrUnexpectedPage", name, err)
 		}
 	}
@@ -199,7 +199,7 @@ func TestRatingsFixtures(t *testing.T) {
 		ratingsPath: fixture(t, "ratings_page1.html"),
 	})
 
-	page, err := client.FirstListPage(ctx, letterboxd.ListRatings, "samplemember")
+	page, err := client.ListPage(ctx, letterboxd.ListRatings, ratingsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestRatingsFixtures(t *testing.T) {
 	}
 	for name, body := range bad {
 		c := clientServing(t, map[string][]byte{ratingsPath: body})
-		if _, err := c.FirstListPage(ctx, letterboxd.ListRatings, "samplemember"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
+		if _, err := c.ListPage(ctx, letterboxd.ListRatings, ratingsPath); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
 			t.Errorf("%s: err = %v, want ErrUnexpectedPage", name, err)
 		}
 	}
@@ -252,7 +252,7 @@ func TestRatingsCountStaysInTheHeading(t *testing.T) {
 		`<section class="sidebar"><p class="profile-stats">Sample has watched 3 films</p>`, 1)
 	ratingsPath := letterboxd.ListPath(letterboxd.ListRatings, "samplemember")
 	client := clientServing(t, map[string][]byte{ratingsPath: []byte(body)})
-	page, err := client.FirstListPage(context.Background(), letterboxd.ListRatings, "samplemember")
+	page, err := client.ListPage(context.Background(), letterboxd.ListRatings, ratingsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestDiaryFixtures(t *testing.T) {
 	diaryPath := letterboxd.ListPath(letterboxd.ListDiary, "samplemember")
 	client := clientServing(t, map[string][]byte{diaryPath: fixture(t, "diary_page1.html")})
 
-	page, err := client.FirstListPage(ctx, letterboxd.ListDiary, "samplemember")
+	page, err := client.ListPage(ctx, letterboxd.ListDiary, diaryPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestDiaryFixtures(t *testing.T) {
 	}
 	for name, body := range bad {
 		c := clientServing(t, map[string][]byte{diaryPath: body})
-		if _, err := c.FirstListPage(ctx, letterboxd.ListDiary, "samplemember"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
+		if _, err := c.ListPage(ctx, letterboxd.ListDiary, diaryPath); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
 			t.Errorf("%s: err = %v, want ErrUnexpectedPage", name, err)
 		}
 	}

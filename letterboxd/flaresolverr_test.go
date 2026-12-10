@@ -78,7 +78,7 @@ func TestFailedFlareSolverrIsStillAChallenge(t *testing.T) {
 	path := letterboxd.ListPath(letterboxd.ListRatings, site.Username())
 	site.Challenge(path, true)
 	site.FailSolver("Error solving the challenge. Timeout after 60.0 seconds.")
-	if _, err := client.FirstListPage(context.Background(), letterboxd.ListRatings, site.Username()); !errors.Is(err, letterboxd.ErrChallenge) {
+	if _, err := client.ListPage(context.Background(), letterboxd.ListRatings, path); !errors.Is(err, letterboxd.ErrChallenge) {
 		t.Fatalf("err = %v, want ErrChallenge", err)
 	}
 	if len(*solved) != 0 {

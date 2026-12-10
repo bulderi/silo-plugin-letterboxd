@@ -31,8 +31,8 @@ type Poster struct {
 // diary.
 type ListPage struct {
 	Films []Poster
-	// nextPath is the path of the next page, or "" on the last page.
-	nextPath string
+	// NextPath is the path of the next page, or "" on the last page.
+	NextPath string
 	// Total is the number of entries the whole list has, as the page reports
 	// it, or -1 when the page does not say.
 	Total int
@@ -162,31 +162,31 @@ func parseListPage(body []byte, ratings bool) (ListPage, error) {
 			}
 		case html.StartTagToken, html.SelfClosingTagToken:
 			tok := z.Token()
-			attrs := attrMap(tok)
+			class := attr(tok.Attr, "class")
 			switch {
-			case tok.Data == "li" && hasClass(attrs["class"], "griditem"):
+			case tok.Data == "li" && hasClass(class, "griditem"):
 				gridDepth++
 				sawGrid = true
 				gridFilms = len(page.Films)
-			case gridDepth > 0 && attrs["data-component-class"] == "LazyPoster":
-				poster, ok := posterFromAttrs(attrs)
+			case gridDepth > 0 && attr(tok.Attr, "data-component-class") == "LazyPoster":
+				poster, ok := posterFromAttrs(tok.Attr)
 				if !ok {
 					return ListPage{}, ErrUnexpectedPage
 				}
 				page.Films = append(page.Films, poster)
-			case ratings && gridDepth > 0 && hasClass(attrs["class"], "rating"):
-				if n, ok := ratedClass(attrs["class"]); ok && len(page.Films) == gridFilms+1 {
+			case ratings && gridDepth > 0 && hasClass(class, "rating"):
+				if n, ok := ratedClass(class); ok && len(page.Films) == gridFilms+1 {
 					page.Films[gridFilms].Rating = n
 				}
-			case tok.Data == "a" && hasClass(attrs["class"], "next") && page.nextPath == "":
-				page.nextPath = attrs["href"]
-			case !ratings && hasClass(attrs["class"], "js-watchlist-content") && page.Total < 0:
-				if n, err := strconv.Atoi(strings.TrimSpace(attrs["data-num-entries"])); err == nil && n >= 0 {
+			case tok.Data == "a" && hasClass(class, "next") && page.NextPath == "":
+				page.NextPath = attr(tok.Attr, "href")
+			case !ratings && hasClass(class, "js-watchlist-content") && page.Total < 0:
+				if n, err := strconv.Atoi(strings.TrimSpace(attr(tok.Attr, "data-num-entries"))); err == nil && n >= 0 {
 					page.Total = n
 				}
-			case ratings && hasClass(attrs["class"], "filtered-message") && hasClass(attrs["class"], "empty-text"):
+			case ratings && hasClass(class, "filtered-message") && hasClass(class, "empty-text"):
 				page.Total = 0
-			case ratings && gridDepth == 0 && tok.Data == "p" && hasClass(attrs["class"], "ui-block-heading") && tt == html.StartTagToken:
+			case ratings && gridDepth == 0 && tok.Data == "p" && hasClass(class, "ui-block-heading") && tt == html.StartTagToken:
 				inHeading = true
 			}
 		case html.EndTagToken:
@@ -235,32 +235,33 @@ func parseDiaryPage(body []byte) (ListPage, error) {
 			return page, nil
 		case html.StartTagToken, html.SelfClosingTagToken:
 			tok := z.Token()
-			attrs := attrMap(tok)
+			class := attr(tok.Attr, "class")
 			if rowDepth > 0 && tok.Data == "tr" && tt == html.StartTagToken {
 				rowDepth++
 			}
 			switch {
-			case tok.Data == "tr" && hasClass(attrs["class"], "diary-entry-row") && rowDepth == 0:
+			case tok.Data == "tr" && hasClass(class, "diary-entry-row") && rowDepth == 0:
 				rowDepth = 1
-				entry = Poster{ViewingID: strings.TrimSpace(attrs["data-viewing-id"])}
+				entry = Poster{ViewingID: strings.TrimSpace(attr(tok.Attr, "data-viewing-id"))}
 				sawPoster = false
-			case rowDepth > 0 && attrs["data-component-class"] == "LazyPoster" && !sawPoster:
-				poster, ok := posterFromAttrs(attrs)
+			case rowDepth > 0 && attr(tok.Attr, "data-component-class") == "LazyPoster" && !sawPoster:
+				poster, ok := posterFromAttrs(tok.Attr)
 				if !ok {
 					return ListPage{}, ErrUnexpectedPage
 				}
 				entry.LID, entry.UID, entry.Slug, entry.Name = poster.LID, poster.UID, poster.Slug, poster.Name
 				sawPoster = true
-			case rowDepth > 0 && tok.Data == "a" && hasClass(attrs["class"], "daydate"):
-				if m := diaryDatePattern.FindStringSubmatch(attrs["href"]); m != nil {
+			case rowDepth > 0 && tok.Data == "a" && hasClass(class, "daydate"):
+				if m := diaryDatePattern.FindStringSubmatch(attr(tok.Attr, "href")); m != nil {
 					entry.WatchedOn = m[1] + "-" + m[2] + "-" + m[3]
 				}
-			case rowDepth == 0 && tok.Data == "a" && hasClass(attrs["class"], "next") && page.nextPath == "" &&
-				strings.Contains(attrs["href"], "/diary/films/page/"):
+			case rowDepth == 0 && tok.Data == "a" && hasClass(class, "next") && page.NextPath == "":
 				// A day's page links its next day as "next"; only the diary's own
 				// pages continue a read.
-				page.nextPath = attrs["href"]
-			case hasClass(attrs["class"], "filtered-message") && hasClass(attrs["class"], "empty-text"):
+				if href := attr(tok.Attr, "href"); strings.Contains(href, "/diary/films/page/") {
+					page.NextPath = href
+				}
+			case hasClass(class, "filtered-message") && hasClass(class, "empty-text"):
 				page.Total = 0
 			}
 		case html.EndTagToken:
@@ -298,17 +299,16 @@ loop:
 			break loop
 		case html.StartTagToken, html.SelfClosingTagToken:
 			tok := z.Token()
-			attrs := attrMap(tok)
 			switch {
 			case tok.Data == "body":
-				film.TMDBID = strings.TrimSpace(attrs["data-tmdb-id"])
-				film.TMDBType = strings.TrimSpace(attrs["data-tmdb-type"])
-			case tok.Data == "meta" && attrs["property"] == "og:url":
-				film.Slug = slugFromFilmURL(attrs["content"])
-			case tok.Data == "meta" && attrs["property"] == "og:title" && film.Title == "":
-				film.Title, film.Year = TitleYear(attrs["content"])
-			case attrs["data-component-class"] == "LazyPoster":
-				if poster, ok := posterFromAttrs(attrs); ok {
+				film.TMDBID = strings.TrimSpace(attr(tok.Attr, "data-tmdb-id"))
+				film.TMDBType = strings.TrimSpace(attr(tok.Attr, "data-tmdb-type"))
+			case tok.Data == "meta" && attr(tok.Attr, "property") == "og:url":
+				film.Slug = slugFromFilmURL(attr(tok.Attr, "content"))
+			case tok.Data == "meta" && attr(tok.Attr, "property") == "og:title" && film.Title == "":
+				film.Title, film.Year = TitleYear(attr(tok.Attr, "content"))
+			case attr(tok.Attr, "data-component-class") == "LazyPoster":
+				if poster, ok := posterFromAttrs(tok.Attr); ok {
 					posters = append(posters, poster)
 				}
 			}
@@ -346,28 +346,28 @@ loop:
 	return film, nil
 }
 
-func posterFromAttrs(attrs map[string]string) (Poster, bool) {
+func posterFromAttrs(attrs []html.Attribute) (Poster, bool) {
 	var ident struct {
 		LID  string `json:"lid"`
 		UID  string `json:"uid"`
 		Type string `json:"type"`
 	}
-	if err := json.Unmarshal([]byte(attrs["data-postered-identifier"]), &ident); err != nil {
+	if err := json.Unmarshal([]byte(attr(attrs, "data-postered-identifier")), &ident); err != nil {
 		return Poster{}, false
 	}
 	if ident.Type != "film" || !ValidLID(ident.LID) {
 		return Poster{}, false
 	}
-	slug := strings.TrimSpace(attrs["data-item-slug"])
+	slug := strings.TrimSpace(attr(attrs, "data-item-slug"))
 	if slug == "" {
-		slug = slugFromFilmURL(attrs["data-item-link"])
+		slug = slugFromFilmURL(attr(attrs, "data-item-link"))
 	}
 	if slug == "" {
 		return Poster{}, false
 	}
-	name := attrs["data-item-full-display-name"]
+	name := attr(attrs, "data-item-full-display-name")
 	if name == "" {
-		name = attrs["data-item-name"]
+		name = attr(attrs, "data-item-name")
 	}
 	return Poster{LID: ident.LID, UID: ident.UID, Slug: slug, Name: html.UnescapeString(name)}, true
 }
@@ -396,19 +396,20 @@ func settingsUsername(body []byte) string {
 			if tok.Data != "input" {
 				continue
 			}
-			if attrs := attrMap(tok); attrs["name"] == "username" {
-				return strings.TrimSpace(attrs["value"])
+			if attr(tok.Attr, "name") == "username" {
+				return strings.TrimSpace(attr(tok.Attr, "value"))
 			}
 		}
 	}
 }
 
-func attrMap(tok html.Token) map[string]string {
-	attrs := make(map[string]string, len(tok.Attr))
-	for _, a := range tok.Attr {
-		attrs[a.Key] = a.Val
+func attr(attrs []html.Attribute, key string) string {
+	for _, a := range attrs {
+		if a.Key == key {
+			return a.Val
+		}
 	}
-	return attrs
+	return ""
 }
 
 func hasClass(classAttr, class string) bool {

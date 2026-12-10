@@ -135,7 +135,7 @@ func (c *Client) solve(ctx context.Context, path string, follow bool) (response,
 	if err != nil {
 		return response{}, err
 	}
-	resp, err := pageResult(path, raw)
+	resp, err := checkStatus(http.MethodGet, path, raw, ErrForbidden, false)
 	if err == nil && c.solved != nil {
 		c.solved(path)
 	}

@@ -15,7 +15,6 @@ import (
 	sdkruntime "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 	"github.com/hashicorp/go-hclog"
 
-	"github.com/bulderi/silo-plugin-letterboxd/letterboxd"
 	"github.com/bulderi/silo-plugin-letterboxd/provider"
 )
 
@@ -37,9 +36,9 @@ func main() {
 		JSONFormat: true,
 	})
 	p := provider.New(provider.Options{
-		Throttle: letterboxd.NewThrottle(requestInterval),
-		Store:    hostStore{},
-		Logger:   logger,
+		RequestInterval: requestInterval,
+		Store:           hostStore{},
+		Logger:          logger,
 	})
 	sdkruntime.ServeManifestWithOptions(manifestJSON, version, capabilityServers(p),
 		sdkruntime.WithConfigure(p.Configure))

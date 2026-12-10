@@ -1,7 +1,9 @@
-package provider
+package provider_test
 
 import (
 	"context"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
+	"github.com/bulderi/silo-plugin-letterboxd/provider"
 )
 
 // manualClock is a clock a test moves by hand.
@@ -101,16 +104,22 @@ func TestRatingLeavesTheMembersEntriesAlone(t *testing.T) {
 	h.site.EditEntry(todayEntry(t, h, "aA1").EntryID)
 
 	rate(t, h, "edited", "aA1", 7)
+	// A second rating for the member-edited entry does not re-fetch it.
+	beforeGets := h.site.CountRequests("GET /api/v0/log-entry/")
+	rate(t, h, "edited-again", "aA1", 8)
+	if got := h.site.CountRequests("GET /api/v0/log-entry/") - beforeGets; got != 0 {
+		t.Fatalf("re-fetched member-edited entry %d times, want 0", got)
+	}
 	rate(t, h, "own", "cC3", 7)
-	h.settings = map[string]string{SettingLogPlays: "false"}
+	h.settings = map[string]string{provider.SettingLogPlays: "false"}
 	rate(t, h, "off", "bB2", 7)
 
-	for _, lid := range []string{"aA1", "bB2", "cC3"} {
+	for lid, wantRating := range map[string]int{"aA1": 8, "bB2": 7, "cC3": 7} {
 		if e := todayEntry(t, h, lid); e.Rating != 0 {
 			t.Errorf("%s: entry = %+v, want it left alone", lid, e)
 		}
-		if got := h.site.Ratings()[lid]; got != 7 {
-			t.Errorf("%s: film rating = %d, want 7", lid, got)
+		if got := h.site.Ratings()[lid]; got != wantRating {
+			t.Errorf("%s: film rating = %d, want %d", lid, got, wantRating)
 		}
 	}
 }
@@ -119,7 +128,7 @@ func TestRatingLeavesTheMembersEntriesAlone(t *testing.T) {
 // the film's rating only, as rating a film on the site does.
 func TestRatingReachesOnlyRecentEntries(t *testing.T) {
 	clock := newManualClock(diaryNow)
-	h := newDiaryHarness(t, func(o *Options) { o.Now = clock.Now })
+	h := newDiaryHarness(t, func(o *provider.Options) { o.Now = clock.Now })
 	h.connectCookie()
 	h.apply(playEvent("play", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)))
 	clock.Add(diaryEntryWindow + time.Hour)
@@ -141,7 +150,7 @@ func TestLoggedEntriesSurviveRestartAndDeletion(t *testing.T) {
 		playEvent("kept", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)),
 		playEvent("deleted", map[string]string{"tmdb": "5550002"}, diaryNow.Add(time.Hour)),
 	)
-	h.p = New(Options{BaseURL: h.site.URL, Store: h.store, Location: stockholm, Now: func() time.Time { return diaryNow }})
+	h.p = provider.New(provider.Options{BaseURL: h.site.URL, Store: h.store, Location: stockholm, Now: func() time.Time { return diaryNow }})
 	var kept []fakesite.DiaryEntry
 	for _, e := range h.site.Diary() {
 		if e.LID != "bB2" {
@@ -186,7 +195,7 @@ func TestEntryReadFailureRetriesTheRating(t *testing.T) {
 // entry keeps the rating it had then.
 func TestRatingReachesOnlyTheNewestEntry(t *testing.T) {
 	clock := newManualClock(diaryNow)
-	h := newDiaryHarness(t, func(o *Options) { o.Now = clock.Now })
+	h := newDiaryHarness(t, func(o *provider.Options) { o.Now = clock.Now })
 	h.connectCookie()
 	h.apply(playEvent("monday", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)))
 	rate(t, h, "rate-monday", "aA1", 6)
@@ -198,6 +207,24 @@ func TestRatingReachesOnlyTheNewestEntry(t *testing.T) {
 	thursday, _ := entryOn(h.site.Diary(), "aA1", "2026-11-19")
 	if monday.Rating != 6 || thursday.Rating != 9 || !thursday.Rewatch {
 		t.Fatalf("monday %+v, thursday %+v; want 6 and a rewatch rated 9", monday, thursday)
+	}
+
+	// If the member edits the newer entry, later ratings must neither touch it
+	// nor fall back to overwriting Monday's earlier viewing.
+	h.site.EditEntry(thursday.EntryID)
+	rate(t, h, "rate-after-edit-1", "aA1", 10)
+	beforeGets := h.site.CountRequests("GET /api/v0/log-entry/")
+	rate(t, h, "rate-after-edit-2", "aA1", 8)
+	if got := h.site.CountRequests("GET /api/v0/log-entry/") - beforeGets; got != 0 {
+		t.Fatalf("re-fetched edited rewatch entry %d times, want 0", got)
+	}
+	monday, _ = entryOn(h.site.Diary(), "aA1", "2026-11-16")
+	thursday, _ = entryOn(h.site.Diary(), "aA1", "2026-11-19")
+	if monday.Rating != 6 || thursday.Rating != 9 {
+		t.Fatalf("monday %+v, thursday %+v; want earlier viewing (6) and edited rewatch (9) untouched", monday, thursday)
+	}
+	if got := h.site.Ratings()["aA1"]; got != 8 {
+		t.Fatalf("film rating = %d, want 8", got)
 	}
 }
 
@@ -252,7 +279,13 @@ func TestEntryGoneBeforeTheUpdate(t *testing.T) {
 	h := newDiaryHarness(t)
 	h.connectCookie()
 	h.apply(playEvent("play", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)))
-	h.site.EntryPatchStatus(404)
+	h.site.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/v0/production-log-entry/") {
+			w.WriteHeader(http.StatusNotFound)
+			return true
+		}
+		return false
+	})
 	rate(t, h, "rate", "aA1", 7)
 	if got := h.site.Ratings()["aA1"]; got != 7 {
 		t.Fatalf("film rating = %d, want 7", got)
@@ -270,7 +303,7 @@ func TestEntryGoneBeforeTheUpdate(t *testing.T) {
 func TestApplyEventsStopsNearTheDeadline(t *testing.T) {
 	h := newDiaryHarness(t)
 	h.connectCookie()
-	ctx, cancel := context.WithTimeout(t.Context(), deadlineHeadroom/2)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	resp, err := h.p.ApplyEvents(ctx, &pluginv1.WatchSyncApplyEventsRequest{Context: h.authContext(), Events: []*pluginv1.WatchSyncEvent{
 		playEvent("play", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour)),

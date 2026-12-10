@@ -62,41 +62,37 @@ type Site struct {
 	// URL is the base URL to point a client at.
 	URL string
 
-	mu              sync.Mutex
-	username        string
-	films           map[string]Film // by slug
-	watchlist       []string        // LIDs, newest first
-	ratings         map[string]int  // by LID, 1 to 10
-	ratingOrder     []string        // LIDs in the ratings page's order
-	ratedReported   *int
-	watched         map[string]bool // LIDs the member has marked watched
-	diary           []DiaryEntry    // newest date first
-	viewingN        int
-	logs            int // diary entries added through the API
-	relationBroken  bool
-	relationStatus  int
-	derived         map[string]bool // LIDs whose rating the site derived
-	unreadableLog   bool
-	entryPatch      int // status every entry update answers, 0 for normal
-	pageSize        int
-	private         bool
-	sessions        map[string]bool
-	sessionN        int
-	rotate          bool
-	remembered      map[string]bool
-	rememberN       int
-	rotateRemember  bool
-	challenge       map[string]bool
-	challengeProbes bool
-	writeProbes     int
-	forbid          map[string]bool
-	rateLimit       map[string]bool
-	solver          *httptest.Server
-	solverError     string
-	refused         map[string]bool
-	missing         map[string]bool
-	reported        *int
-	requests        []string
+	mu             sync.Mutex
+	username       string
+	films          map[string]Film // by slug
+	watchlist      []string        // LIDs, newest first
+	ratings        map[string]int  // by LID, 1 to 10
+	ratingOrder    []string        // LIDs in the ratings page's order
+	ratedReported  *int
+	watched        map[string]bool // LIDs the member has marked watched
+	diary          []DiaryEntry    // newest date first
+	viewingN       int
+	logs           int // diary entries added through the API
+	derived        map[string]bool
+	unreadableLog  bool
+	pageSize       int
+	private        bool
+	sessions       map[string]bool
+	sessionN       int
+	rotate         bool
+	remembered     map[string]bool
+	rememberN      int
+	rotateRemember bool
+	challenge      map[string]bool
+	writeProbes    int
+	rateLimit      map[string]bool
+	solver         *httptest.Server
+	solverError    string
+	refused        map[string]bool
+	missing        map[string]bool
+	reported       *int
+	requests       []string
+	intercept      func(http.ResponseWriter, *http.Request) bool
 }
 
 // New starts a fake site for member "samplemember".
@@ -110,7 +106,6 @@ func New(t testing.TB) *Site {
 		sessions:   map[string]bool{},
 		remembered: map[string]bool{},
 		challenge:  map[string]bool{},
-		forbid:     map[string]bool{},
 		rateLimit:  map[string]bool{},
 		refused:    map[string]bool{},
 		missing:    map[string]bool{},
@@ -235,9 +230,25 @@ func (s *Site) DeriveRating(lid string) {
 // JSON; the entry is still added.
 func (s *Site) UnreadableLogAnswer(on bool) { s.mu.Lock(); s.unreadableLog = on; s.mu.Unlock() }
 
-// EntryPatchStatus makes every entry update answer this status, or behave
-// normally (0).
-func (s *Site) EntryPatchStatus(status int) { s.mu.Lock(); s.entryPatch = status; s.mu.Unlock() }
+// Intercept installs a custom HTTP handler that runs before normal routing
+// (pass nil to clear). Returning true stops normal handling for that request.
+func (s *Site) Intercept(fn func(http.ResponseWriter, *http.Request) bool) {
+	s.mu.Lock()
+	s.intercept = fn
+	s.mu.Unlock()
+}
+
+// WriteChallenge writes the Cloudflare challenge page response.
+func (s *Site) WriteChallenge(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write(fixture(s.t, "challenge.html"))
+}
+
+// WriteForbidden writes Letterboxd's own 403 response.
+func (s *Site) WriteForbidden(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write(fixture(s.t, "forbidden.html"))
+}
 
 // AddReviewQuietly gives an entry a review without changing its whenUpdated,
 // which the real site does not do; it checks the plugin does not rely on
@@ -306,22 +317,12 @@ func (s *Site) Diary() []DiaryEntry {
 	return append([]DiaryEntry(nil), s.diary...)
 }
 
-// BreakRelation makes the rewatch check answer a page that is not JSON.
-func (s *Site) BreakRelation(on bool) { s.mu.Lock(); s.relationBroken = on; s.mu.Unlock() }
-
-// RelationStatus makes the rewatch check answer this status, or stop (0).
-func (s *Site) RelationStatus(status int) { s.mu.Lock(); s.relationStatus = status; s.mu.Unlock() }
-
 // Logs counts the diary entries added through the site's API.
 func (s *Site) Logs() int { s.mu.Lock(); defer s.mu.Unlock(); return s.logs }
 
 // WriteProbes counts watchlist writes targeting an unknown film LID, which
 // SessionCanWrite uses to probe whether a session can write.
 func (s *Site) WriteProbes() int { s.mu.Lock(); defer s.mu.Unlock(); return s.writeProbes }
-
-// ChallengeWriteProbes makes watchlist write probes answer with a Cloudflare
-// challenge.
-func (s *Site) ChallengeWriteProbes(on bool) { s.mu.Lock(); s.challengeProbes = on; s.mu.Unlock() }
 
 func (s *Site) sortDiary() {
 	sort.SliceStable(s.diary, func(i, j int) bool { return s.diary[i].Date > s.diary[j].Date })
@@ -363,9 +364,6 @@ func (s *Site) IssueRememberCookie() string {
 
 // Challenge makes a path answer with a Cloudflare challenge (or stop, on=false).
 func (s *Site) Challenge(path string, on bool) { s.mu.Lock(); s.challenge[path] = on; s.mu.Unlock() }
-
-// Forbid makes a path answer with Letterboxd's 403 page (or stop, on=false).
-func (s *Site) Forbid(path string, on bool) { s.mu.Lock(); s.forbid[path] = on; s.mu.Unlock() }
 
 // RateLimit makes a path answer 429 (or stop, on=false).
 func (s *Site) RateLimit(path string, on bool) { s.mu.Lock(); s.rateLimit[path] = on; s.mu.Unlock() }
@@ -411,21 +409,13 @@ func (s *Site) serve(w http.ResponseWriter, r *http.Request) {
 		s.t.Errorf("%s %s: remember-me cookie was sent as %s", r.Method, r.URL.Path, sessionCookie)
 	}
 	if s.challenge[r.URL.Path] {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(fixture(s.t, "challenge.html"))
+		s.WriteChallenge(w)
 		return
 	}
 	if s.isWriteProbe(r) {
 		s.writeProbes++
-		if s.challengeProbes {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write(fixture(s.t, "challenge.html"))
-			return
-		}
 	}
-	if s.forbid[r.URL.Path] {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(fixture(s.t, "forbidden.html"))
+	if s.intercept != nil && s.intercept(w, r) {
 		return
 	}
 	if s.rateLimit[r.URL.Path] {
@@ -659,16 +649,7 @@ func (s *Site) writeDiary(w http.ResponseWriter, signedIn bool, entries []DiaryE
 // checkRelation answers the Log form's question about a film: the member's
 // like and rating, and the earliest diary entries, which decide "rewatch".
 func (s *Site) checkRelation(w http.ResponseWriter, r *http.Request, signedIn bool) {
-	if s.relationStatus != 0 {
-		w.WriteHeader(s.relationStatus)
-		return
-	}
 	w.Header().Set("content-type", "application/json;charset=UTF-8")
-	if s.relationBroken {
-		w.Header().Set("content-type", "text/html; charset=UTF-8")
-		_, _ = io.WriteString(w, "<html>maintenance</html>")
-		return
-	}
 	var film Film
 	found := false
 	for _, f := range s.films {
@@ -725,6 +706,18 @@ func (s *Site) getLogEntry(w http.ResponseWriter, r *http.Request, entryID strin
 	_, _ = io.WriteString(w, entryJSON(s.diary[i]))
 }
 
+type logEntryReq struct {
+	ProductionID string `json:"productionId"`
+	DiaryDetails *struct {
+		DiaryDate string `json:"diaryDate"`
+		Rewatch   bool   `json:"rewatch"`
+	} `json:"diaryDetails"`
+	Review json.RawMessage `json:"review"`
+	Tags   []string        `json:"tags"`
+	Rating *float64        `json:"rating"`
+	Like   bool            `json:"like"`
+}
+
 // changeLogEntry updates an entry like the site's edit form, which replaces
 // the review, tags, rating, and like, or deletes it.
 func (s *Site) changeLogEntry(w http.ResponseWriter, r *http.Request, entryID string, signedIn bool) {
@@ -737,26 +730,13 @@ func (s *Site) changeLogEntry(w http.ResponseWriter, r *http.Request, entryID st
 		http.NotFound(w, r)
 		return
 	}
-	if r.Method == http.MethodPatch && s.entryPatch != 0 {
-		w.WriteHeader(s.entryPatch)
-		return
-	}
 	w.Header().Set("content-type", "application/json;charset=UTF-8")
 	if r.Method == http.MethodDelete {
 		s.diary = append(s.diary[:i], s.diary[i+1:]...)
 		_, _ = io.WriteString(w, `{"relationship":{}}`)
 		return
 	}
-	var req struct {
-		DiaryDetails *struct {
-			DiaryDate string `json:"diaryDate"`
-			Rewatch   bool   `json:"rewatch"`
-		} `json:"diaryDetails"`
-		Review json.RawMessage `json:"review"`
-		Tags   []string        `json:"tags"`
-		Rating *float64        `json:"rating"`
-		Like   bool            `json:"like"`
-	}
+	var req logEntryReq
 	body, _ := io.ReadAll(r.Body)
 	if err := json.Unmarshal(body, &req); err != nil || req.DiaryDetails == nil {
 		s.t.Errorf("PATCH log entry body = %q", body)
@@ -779,20 +759,10 @@ func (s *Site) changeLogEntry(w http.ResponseWriter, r *http.Request, entryID st
 // postLogEntry adds a diary entry the way the site's Log form does.
 func (s *Site) postLogEntry(w http.ResponseWriter, r *http.Request, signedIn bool) {
 	if !signedIn || r.Header.Get("x-csrf-token") != csrfValue {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(fixture(s.t, "forbidden.html"))
+		s.WriteForbidden(w)
 		return
 	}
-	var req struct {
-		ProductionID string `json:"productionId"`
-		DiaryDetails *struct {
-			DiaryDate string `json:"diaryDate"`
-			Rewatch   bool   `json:"rewatch"`
-		} `json:"diaryDetails"`
-		Tags   []string `json:"tags"`
-		Rating *float64 `json:"rating"`
-		Like   bool     `json:"like"`
-	}
+	var req logEntryReq
 	body, _ := io.ReadAll(r.Body)
 	if err := json.Unmarshal(body, &req); err != nil || req.DiaryDetails == nil {
 		s.t.Errorf("POST log entry body = %q", body)
@@ -992,8 +962,7 @@ func (s *Site) patchRating(w http.ResponseWriter, r *http.Request, lid string, s
 		return
 	}
 	if raw == "null" {
-		delete(s.ratings, lid)
-		s.ratingOrder = without(s.ratingOrder, lid)
+		s.setFilmRating(lid, 0)
 	} else {
 		stars, err := strconv.ParseFloat(raw, 64)
 		tenths := int(stars * 2)
@@ -1002,9 +971,7 @@ func (s *Site) patchRating(w http.ResponseWriter, r *http.Request, lid string, s
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		s.ratings[lid] = tenths
-		s.ratingOrder = append([]string{lid}, without(s.ratingOrder, lid)...)
-		s.watched[lid] = true
+		s.setFilmRating(lid, tenths)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

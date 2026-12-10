@@ -1,8 +1,10 @@
-package provider
+package provider_test
 
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +13,7 @@ import (
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
+	"github.com/bulderi/silo-plugin-letterboxd/provider"
 )
 
 var testFilms = []fakesite.Film{
@@ -77,22 +80,22 @@ type harness struct {
 	t     *testing.T
 	site  *fakesite.Site
 	store *memStore
-	p     *Provider
+	p     *provider.Provider
 	creds *pluginv1.WatchSyncCredentials
 	// settings are the connection settings the host sends.
 	settings map[string]string
 }
 
-func newHarness(t *testing.T, opts ...func(*Options)) *harness {
+func newHarness(t *testing.T, opts ...func(*provider.Options)) *harness {
 	t.Helper()
 	site := fakesite.New(t)
 	site.AddFilms(testFilms...)
 	store := newMemStore()
-	o := Options{BaseURL: site.URL, Store: store}
+	o := provider.Options{BaseURL: site.URL, Store: store}
 	for _, opt := range opts {
 		opt(&o)
 	}
-	return &harness{t: t, site: site, store: store, p: New(o)}
+	return &harness{t: t, site: site, store: store, p: provider.New(o)}
 }
 
 // connectCookie connects the way a new connection does and returns the cookie.
@@ -111,7 +114,7 @@ func (h *harness) exchange(username, apiKey string) *pluginv1.WatchSyncCredentia
 	h.t.Helper()
 	resp, err := h.p.ExchangeAPIKey(context.Background(), &pluginv1.WatchSyncExchangeAPIKeyRequest{
 		CapabilityId:   "letterboxd",
-		ProviderConfig: &pluginv1.WatchSyncProviderConfig{Values: map[string]string{ConnectionUsernameKey: username}},
+		ProviderConfig: &pluginv1.WatchSyncProviderConfig{Values: map[string]string{provider.ConnectionUsernameKey: username}},
 		ApiKey:         apiKey,
 	})
 	if err != nil {
@@ -409,7 +412,7 @@ func TestCookieExpiredOnPrivateRead(t *testing.T) {
 // permission error.
 func TestCookieExpiredMidPrivateWatchlistRead(t *testing.T) {
 	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = time.Second })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now; o.PageBudget = time.Second })
 	h.site.SetPrivate(true)
 	h.site.SetPageSize(2)
 	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4")
@@ -461,6 +464,27 @@ func TestCookieExpiredOnWrite(t *testing.T) {
 	}
 }
 
+// When a batch fails with a dead cookie while the front page is challenged,
+// the refusal probe still detects the dead cookie by loading CSRF from the
+// refused film's page instead of "/".
+func TestCookieExpiredProbeUsesRefusedFilmSlug(t *testing.T) {
+	h := newHarness(t)
+	h.site.SetWatchlist("aA1")
+	h.connectCookie()
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
+	}
+	h.site.ExpireSessions()
+	h.site.Challenge("/", true)
+	resp := h.apply(movieEvent("1", opAdd, "letterboxd:aA1", nil))
+	if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
+		t.Fatalf("fault = %v, want INVALID_CREDENTIAL without hitting challenged front page", resp.GetFault())
+	}
+	if slices.Contains(h.site.Requests(), "GET /") {
+		t.Fatalf("probe touched front page: %v", h.site.Requests())
+	}
+}
+
 // One film the site refuses says nothing about the cookie when another write
 // in the batch went through, in either order.
 func TestCookieRefusedFilmDoesNotFailBatch(t *testing.T) {
@@ -482,6 +506,9 @@ func TestCookieRefusedFilmDoesNotFailBatch(t *testing.T) {
 		if got["aA1"] != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY ||
 			got["bB2"] != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
 			t.Fatalf("order %v: statuses = %v", order, got)
+		}
+		if n := h.site.WriteProbes(); n != 0 {
+			t.Fatalf("order %v: write probes = %d, want 0 (another write succeeded)", order, n)
 		}
 	}
 }
@@ -508,7 +535,13 @@ func TestCookieFailedCheckKeepsConnection(t *testing.T) {
 	h := newHarness(t)
 	h.connectCookie()
 	h.site.ExpireSessions()
-	h.site.ChallengeWriteProbes(true)
+	h.site.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/v0/me/watchlist/") && !strings.HasSuffix(r.URL.Path, "/aA1") {
+			h.site.WriteChallenge(w)
+			return true
+		}
+		return false
+	})
 	resp := h.apply(movieEvent("1", opAdd, "letterboxd:aA1", nil))
 	if resp.GetFault() != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
 		t.Fatalf("resp = %v", resp)
@@ -611,7 +644,7 @@ func TestListWatchlistAcrossPages(t *testing.T) {
 
 func TestListWatchlistSplitsSlowLookupsOverPages(t *testing.T) {
 	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = 4 * time.Second })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now; o.PageBudget = 4 * time.Second })
 	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4", "gG7")
 	h.connectCookie()
 
@@ -638,7 +671,7 @@ func TestListWatchlistSplitsSlowLookupsOverPages(t *testing.T) {
 // the host receives: the traversal serves the list as it was read.
 func TestListWatchlistIsASnapshot(t *testing.T) {
 	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = 3 * time.Second })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now; o.PageBudget = 3 * time.Second })
 	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4")
 	h.connectCookie()
 
@@ -671,7 +704,7 @@ func TestListWatchlistIsASnapshot(t *testing.T) {
 // read instead of reporting that film as removed.
 func TestListWatchlistChangedWhileReadingPages(t *testing.T) {
 	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = time.Second })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now; o.PageBudget = time.Second })
 	h.site.SetPageSize(2)
 	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4")
 	h.connectCookie()
@@ -703,7 +736,7 @@ func TestListWatchlistChangedWhileReadingPages(t *testing.T) {
 // single call runs into the host's deadline, even with every film cached.
 func TestListWatchlistReadsPagesAcrossCalls(t *testing.T) {
 	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
 	h.site.SetPageSize(1)
 	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4", "gG7")
 	h.connectCookie()
@@ -769,6 +802,22 @@ func TestListWatchlistFailuresNeverReturnPartialLists(t *testing.T) {
 			func(site *fakesite.Site) { site.RemoveFilmPage("a-long-winter") },
 			pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
 		},
+		"cyclic pagination loop": {
+			func(site *fakesite.Site) {
+				site.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/samplemember/watchlist/page/2/" {
+						w.Header().Set("content-type", "text/html; charset=UTF-8")
+						_, _ = w.Write([]byte(`<!DOCTYPE html><html><head><script>person = { username: "", loggedIn: false };</script></head>` +
+							`<body><div class="js-watchlist-content"><ul class="grid"><li class="griditem">` +
+							`<div data-component-class="LazyPoster" data-item-slug="a-long-winter" data-item-name="A Long Winter (1998)" data-postered-identifier='{"lid":"cC3","uid":"film:cC3","type":"film"}'></div>` +
+							`</li></ul></div><a class="next" href="/samplemember/watchlist/">Older</a></body></html>`))
+						return true
+					}
+					return false
+				})
+			},
+			pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -810,7 +859,7 @@ func TestFilmCachePersistsAcrossRestarts(t *testing.T) {
 	if _, _, fault := h.listAll(); fault != nil {
 		t.Fatal(fault)
 	}
-	restarted := New(Options{BaseURL: h.site.URL, Store: h.store})
+	restarted := provider.New(provider.Options{BaseURL: h.site.URL, Store: h.store})
 	h.p = restarted
 	before := h.site.CountRequests("GET /film/")
 	items, _, fault := h.listAll()
@@ -848,7 +897,7 @@ func TestListRemoteStateRejectsBadRequests(t *testing.T) {
 
 func TestPageTokenBelongsToOneAccount(t *testing.T) {
 	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
 	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4")
 	h.connectCookie()
 	watchlist := []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST}
@@ -856,22 +905,31 @@ func TestPageTokenBelongsToOneAccount(t *testing.T) {
 	if resp.GetNextPageToken() == "" {
 		t.Fatal("want more than one page")
 	}
+	token := resp.GetNextPageToken()
 	other := &pluginv1.WatchSyncCredentials{
 		AccessToken:      "x",
-		SecretAttributes: map[string]string{attrUsername: "someoneelse"},
+		SecretAttributes: map[string]string{"username": "someoneelse"},
 	}
-	resp, _ = h.p.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+	rejected, _ := h.p.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
 		Context:    &pluginv1.WatchSyncAuthenticatedContext{Credentials: other},
-		StateKinds: watchlist, PageToken: resp.GetNextPageToken(),
+		StateKinds: watchlist, PageToken: token,
 	})
-	if resp.GetFault() == nil || len(resp.GetItems()) != 0 {
-		t.Fatalf("another account read the snapshot: %v", resp)
+	if rejected.GetFault() == nil || len(rejected.GetItems()) != 0 {
+		t.Fatalf("another account read the snapshot: %v", rejected)
+	}
+	// The rejected guess must not evict the legitimate owner's active read.
+	resumed, _ := h.p.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+		Context:    h.authContext(),
+		StateKinds: watchlist, PageToken: token,
+	})
+	if resumed.GetFault() != nil || len(resumed.GetItems()) == 0 {
+		t.Fatalf("owner's read was evicted after another account's guess: %v", resumed)
 	}
 }
 
 func TestConcurrentPageTokenRejectedWithoutRace(t *testing.T) {
 	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
 	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4")
 	h.connectCookie()
 	watchlist := []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST}
@@ -1024,37 +1082,9 @@ func TestRefreshAndGetAccount(t *testing.T) {
 	}
 }
 
-func TestFilmCacheShardsStayWithinHostLimits(t *testing.T) {
-	store := newMemStore()
-	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
-	catalog := newFilmCatalog(store, func() time.Time { return now }, nil)
-	if err := catalog.loadStore(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 5000; i++ {
-		catalog.put(cachedFilm{
-			LID: fmt.Sprintf("L%05d", i), Slug: fmt.Sprintf("film-number-%d", i), Title: strings.Repeat("Title ", 20),
-			TMDBID: fmt.Sprint(100000 + i), TMDBType: "movie", CheckedAt: now.Unix() - int64(i),
-		})
-	}
-	if err := catalog.flushStore(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(store.values) > cacheShards {
-		t.Fatalf("%d keys, want at most %d", len(store.values), cacheShards)
-	}
-	reloaded := newFilmCatalog(store, func() time.Time { return now }, nil)
-	if err := reloaded.loadStore(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if film, ok := reloaded.byExternal("tmdb", "100042"); !ok || film.LID != "L00042" {
-		t.Fatalf("reloaded lookup = %+v, %v", film, ok)
-	}
-}
-
 func TestFilmCacheExpiry(t *testing.T) {
 	clock := newManualClock(time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC))
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now })
 	h.site.SetWatchlist("aA1", "eE5")
 	h.connectCookie()
 
@@ -1090,7 +1120,7 @@ func TestFilmCacheExpiry(t *testing.T) {
 
 func TestListWatchlistUsesStaleCacheWhenFilmPageGone(t *testing.T) {
 	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
-	h := newHarness(t, func(o *Options) { o.Now = func() time.Time { return now } })
+	h := newHarness(t, func(o *provider.Options) { o.Now = func() time.Time { return now } })
 	h.site.SetWatchlist("aA1", "bB2")
 	h.connectCookie()
 	if _, _, fault := h.listAll(); fault != nil {
@@ -1124,10 +1154,10 @@ func (f *failingStore) Read(ctx context.Context, key string) ([]byte, bool, erro
 func TestFilmCacheFlushWaitsForLoad(t *testing.T) {
 	clock := newManualClock(time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC))
 	store := &failingStore{memStore: newMemStore()}
-	h := newHarness(t, func(o *Options) { o.Store = store; o.Now = clock.Now })
+	h := newHarness(t, func(o *provider.Options) { o.Store = store; o.Now = clock.Now })
 	// 65 films across 64 shards guarantees shard sharing without reaching
 	// into the shard hash function.
-	lids := manyFilms(h, cacheShards+1)
+	lids := manyFilms(h, 65)
 	h.site.SetWatchlist(lids...)
 	h.connectCookie()
 	if _, _, fault := h.listAll(); fault != nil {
@@ -1144,7 +1174,7 @@ func TestFilmCacheFlushWaitsForLoad(t *testing.T) {
 		TMDBID: "9990000", TMDBType: "movie",
 	})
 	h.site.SetWatchlist("aA1", "m0")
-	h.p = New(Options{BaseURL: h.site.URL, Store: store, Now: clock.Now})
+	h.p = provider.New(provider.Options{BaseURL: h.site.URL, Store: store, Now: clock.Now})
 	if _, _, fault := h.listAll(); fault != nil {
 		t.Fatal(fault)
 	}
@@ -1161,7 +1191,7 @@ func TestFilmCacheFlushWaitsForLoad(t *testing.T) {
 	// and the newer TMDB id for m0 without fetching a single film page.
 	all := append([]string{"aA1"}, lids...)
 	h.site.SetWatchlist(all...)
-	h.p = New(Options{BaseURL: h.site.URL, Store: store, Now: clock.Now})
+	h.p = provider.New(provider.Options{BaseURL: h.site.URL, Store: store, Now: clock.Now})
 	before := h.site.CountRequests("GET /film/")
 	items, _, fault := h.listAll()
 	if fault != nil || len(items) != len(all) {
@@ -1214,7 +1244,7 @@ func TestFilmCacheLazyLoadsOnlyWhenNeeded(t *testing.T) {
 
 func TestTraversalLifetimeAndTokens(t *testing.T) {
 	clock := &stepClock{t: time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), step: time.Second}
-	h := newHarness(t, func(o *Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now; o.PageBudget = 2 * time.Second })
 	h.site.SetWatchlist("aA1", "bB2", "cC3", "dD4", "gG7")
 	h.connectCookie()
 	watchlist := []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST}
@@ -1265,7 +1295,7 @@ func TestTraversalLifetimeAndTokens(t *testing.T) {
 // named in page warnings that Silo shows with the sync run.
 func TestListWatchlistReportsSkippedEntries(t *testing.T) {
 	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
-	h := newHarness(t, func(o *Options) { o.Now = func() time.Time { return now } })
+	h := newHarness(t, func(o *provider.Options) { o.Now = func() time.Time { return now } })
 	h.site.SetWatchlist("aA1", "eE5", "fF6")
 	h.connectCookie()
 	if _, _, fault := h.listAll(); fault != nil {
@@ -1295,20 +1325,33 @@ func TestListWatchlistReportsSkippedEntries(t *testing.T) {
 	}
 }
 
-func TestSummarizeNamesStaysUnderTheHostLimit(t *testing.T) {
-	var names []string
-	for i := 0; i < 40; i++ {
-		names = append(names, fmt.Sprintf("A Fairly Long Film Title Number %d (2001)", i))
+// Warnings stay under the host's 300-byte limit even when dozens of films or
+// a single oversized title are skipped.
+func TestWarningsStayUnderHostLimit(t *testing.T) {
+	h := newHarness(t)
+	var lids []string
+	for i := range 40 {
+		lid := fmt.Sprintf("u%02d", i)
+		h.site.AddFilms(fakesite.Film{
+			LID: lid, Slug: fmt.Sprintf("unlinked-%d", i),
+			Title: fmt.Sprintf("A Fairly Long Film Title Number %d", i), Year: 2001,
+		})
+		lids = append(lids, lid)
 	}
-	got := summarizeNames("Skipped 40 films that have no TMDB or IMDb link on Letterboxd", names)
-	if len(got) > maxWarningBytes || !strings.Contains(got, "more") {
-		t.Fatalf("%d bytes: %s", len(got), got)
+	h.site.SetWatchlist(lids...)
+	h.connectCookie()
+	_, _, warnings, fault := h.listKind(pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST)
+	if fault != nil || len(warnings) != 1 {
+		t.Fatalf("warnings=%v fault=%v", warnings, fault)
 	}
-	long := []string{strings.Repeat("x", 400)}
-	if got := summarizeNames("Skipped 1 film", long); len(got) > maxWarningBytes || !strings.Contains(got, "1 not listed") {
-		t.Fatalf("oversized name: %q", got)
+	if len(warnings[0]) > 300 || !strings.Contains(warnings[0], "more") {
+		t.Fatalf("%d bytes: %s", len(warnings[0]), warnings[0])
 	}
-	if got := summarizeNames("Skipped 2", []string{"A (2001)", "B (2002)"}); got != "Skipped 2: A (2001); B (2002)" {
-		t.Fatalf("got %q", got)
+
+	h.site.AddFilms(fakesite.Film{LID: "long1", Slug: "oversized-title", Title: strings.Repeat("x", 400), Year: 2020})
+	h.site.SetWatchlist("long1")
+	_, _, warnings, fault = h.listKind(pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST)
+	if fault != nil || len(warnings) != 1 || len(warnings[0]) > 300 || !strings.Contains(warnings[0], "1 not listed") {
+		t.Fatalf("oversized warning = %v, fault = %v", warnings, fault)
 	}
 }

@@ -269,7 +269,7 @@ func checkRatingWrite(ctx context.Context, client *letterboxd.Client, username s
 			fail("rate %d: %v (check %s/film/%s/)", rating, err, letterboxd.DefaultBaseURL, film.Slug)
 		}
 		// The most recently rated film is the first on the first page.
-		page, err := client.FirstListPage(ctx, letterboxd.ListRatings, username)
+		page, err := client.ListPage(ctx, letterboxd.ListRatings, letterboxd.ListPath(letterboxd.ListRatings, username))
 		if err != nil {
 			fail("%v", err)
 		}
@@ -300,7 +300,8 @@ func checkRatingWrite(ctx context.Context, client *letterboxd.Client, username s
 // first in the most-recently-rated order.
 func checkRerate(ctx context.Context, client *letterboxd.Client, username string, film letterboxd.FilmPage, old int) {
 	step("change an older rating and set it back")
-	page, err := client.FirstListPage(ctx, letterboxd.ListRatings, username)
+	ratingsPath := letterboxd.ListPath(letterboxd.ListRatings, username)
+	page, err := client.ListPage(ctx, letterboxd.ListRatings, ratingsPath)
 	if err != nil {
 		fail("%v", err)
 	}
@@ -315,7 +316,7 @@ func checkRerate(ctx context.Context, client *letterboxd.Client, username string
 		if err := client.SetRating(ctx, film.LID, film.Slug, rating); err != nil {
 			fail("rate %d: %v (your rating was %d/10: %s/film/%s/)", rating, err, old, letterboxd.DefaultBaseURL, film.Slug)
 		}
-		page, err := client.FirstListPage(ctx, letterboxd.ListRatings, username)
+		page, err := client.ListPage(ctx, letterboxd.ListRatings, ratingsPath)
 		if err != nil {
 			fail("%v (your rating was %d/10)", err, old)
 		}

@@ -252,6 +252,7 @@ const (
 
 func TestExchangeAPIKeyStoresTheCookie(t *testing.T) {
 	h := newHarness(t)
+	h.site.SetPrivate(true)
 	h.site.SetWatchlist("aA1")
 	cookie := h.site.IssueRememberCookie()
 	resp := h.exchange(h.site.Username(), "letterboxd.user="+cookie)
@@ -266,16 +267,12 @@ func TestExchangeAPIKeyStoresTheCookie(t *testing.T) {
 	if creds.GetAccessToken() != cookie || creds.GetRefreshToken() != cookie {
 		t.Fatalf("access = %q, refresh = %q, want the cookie in both", creds.GetAccessToken(), creds.GetRefreshToken())
 	}
-	attrs := creds.GetSecretAttributes()
-	if attrs[attrUsername] != h.site.Username() {
-		t.Fatalf("username attribute = %q", attrs[attrUsername])
-	}
-	stored, ok := credentialsFromContext(&pluginv1.WatchSyncAuthenticatedContext{Credentials: creds})
-	if !ok || stored.session.Remember != cookie {
-		t.Fatalf("stored = %+v, ok = %v", stored, ok)
-	}
-	if stored.session.Current != "" {
-		t.Fatal("the remember-me cookie must not be sent as the session cookie")
+	// Using the returned credentials reads the private watchlist cleanly;
+	// fakesite verifies the remember-me cookie is not sent as the session cookie.
+	h.creds = creds
+	items, _, fault := h.listAll()
+	if fault != nil || len(items) != 1 || items[0].GetProviderItemKey() != "letterboxd:aA1" {
+		t.Fatalf("private read with stored creds: items=%v fault=%v", keys(items), fault)
 	}
 }
 

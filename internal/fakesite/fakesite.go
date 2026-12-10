@@ -407,6 +407,9 @@ func (s *Site) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("user-agent") != UserAgent {
 		s.t.Errorf("%s %s: unexpected user-agent %q", r.Method, r.URL.Path, r.Header.Get("user-agent"))
 	}
+	if c, err := r.Cookie(sessionCookie); err == nil && s.remembered[c.Value] {
+		s.t.Errorf("%s %s: remember-me cookie was sent as %s", r.Method, r.URL.Path, sessionCookie)
+	}
 	if s.challenge[r.URL.Path] {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write(Fixture(s.t, "challenge.html"))

@@ -1,14 +1,11 @@
 // Package provider implements Silo's watch_sync_provider.v1 capability for a
-// Letterboxd watchlist and ratings: movies only, both directions.
+// Letterboxd watchlist, ratings, and diary: movies only, both directions.
 package provider
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
-	"strings"
-	"sync/atomic"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -27,17 +24,6 @@ const (
 	// deadlineHeadroom leaves time to answer before the host's RPC deadline.
 	deadlineHeadroom = 30 * time.Second
 )
-
-// SettingFlareSolverr is the server-wide setting that names a FlareSolverr
-// service, in its SettingFlareSolverrURL field.
-const (
-	SettingFlareSolverr    = "flaresolverr"
-	SettingFlareSolverrURL = "url"
-)
-
-// usernamePattern is what can be a Letterboxd username. It keeps an email
-// address, a pasted URL, or a dot segment out of the watchlist path.
-var usernamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // Options configures a Provider.
 type Options struct {
@@ -60,14 +46,9 @@ type Options struct {
 type Provider struct {
 	pluginv1.UnimplementedWatchSyncProviderServer
 
-	baseURL string
-	// solver is the FlareSolverr service from the plugin's settings, or nil.
-	solver     atomic.Pointer[letterboxd.FlareSolverr]
-	throttle   *letterboxd.Throttle
 	pageBudget time.Duration
-	logger     hclog.Logger
 	now        func() time.Time
-	films      *filmCatalog
+	sessions   *sessions
 	traversals *listTraversals
 	writes     *eventApplier
 }
@@ -92,12 +73,9 @@ func New(opts Options) *Provider {
 	}
 	films := newFilmCatalog(opts.Store, now, logger)
 	return &Provider{
-		baseURL:    opts.BaseURL,
-		throttle:   opts.Throttle,
 		pageBudget: budget,
-		logger:     logger,
 		now:        now,
-		films:      films,
+		sessions:   newSessions(opts.BaseURL, opts.Throttle, logger),
 		traversals: newListTraversals(30*time.Minute, opts.Store, films, location, now, logger),
 		writes:     newEventApplier(opts.Store, films, location, now, logger),
 	}
@@ -106,32 +84,8 @@ func New(opts Options) *Provider {
 // Configure applies the plugin's server-wide settings, which Silo sends when
 // the plugin starts and restarts it to change.
 func (p *Provider) Configure(_ context.Context, entries []*pluginv1.ConfigEntry) error {
-	var raw string
-	for _, entry := range entries {
-		if entry.GetKey() == SettingFlareSolverr {
-			raw, _ = entry.GetValue().AsMap()[SettingFlareSolverrURL].(string)
-		}
-	}
-	p.solver.Store(nil)
-	if raw == "" {
-		return nil
-	}
-	solver, err := letterboxd.NewFlareSolverr(raw)
-	if err != nil {
-		// A failed start would stop every sync, not just challenged pages.
-		p.logger.Warn("FlareSolverr setting ignored", "error", err)
-		return nil
-	}
-	p.solver.Store(solver)
-	p.logger.Info("letterboxd challenges go through FlareSolverr")
+	p.sessions.configure(entries)
 	return nil
-}
-
-func (p *Provider) newClient() (*letterboxd.Client, error) {
-	return letterboxd.New(letterboxd.Options{
-		BaseURL: p.baseURL, Throttle: p.throttle, FlareSolverr: p.solver.Load(),
-		Solved: func(path string) { p.logger.Info("letterboxd page loaded through FlareSolverr", "path", path) },
-	})
 }
 
 // ExchangeAPIKey connects an account: the connection config carries the
@@ -139,98 +93,18 @@ func (p *Provider) newClient() (*letterboxd.Client, error) {
 // site's sign-in page sits behind a Cloudflare challenge, so a new connection
 // never goes through it.
 func (p *Provider) ExchangeAPIKey(ctx context.Context, req *pluginv1.WatchSyncExchangeAPIKeyRequest) (*pluginv1.WatchSyncCredentialResponse, error) {
-	invalid := func(message string) (*pluginv1.WatchSyncCredentialResponse, error) {
-		return &pluginv1.WatchSyncCredentialResponse{Fault: newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST, message)}, nil
-	}
-	username := strings.TrimSpace(req.GetProviderConfig().GetValues()[ConnectionUsernameKey])
-	if username == "" || strings.TrimSpace(req.GetApiKey()) == "" {
-		return invalid("Enter your Letterboxd username and the value of your letterboxd.user cookie.")
-	}
-	if !usernamePattern.MatchString(username) {
-		return invalid("Enter your Letterboxd username as it appears in your profile address, not your email address.")
-	}
-	cookie, ok := letterboxd.ParseRememberCookie(req.GetApiKey())
-	if !ok {
-		return invalid("That is not a cookie value. Paste only the value of the letterboxd.user cookie.")
-	}
-	creds, err := p.connectWithCookie(ctx, username, cookie)
-	if err != nil {
-		p.logger.Warn("letterboxd connection failed", "error", err)
-		return &pluginv1.WatchSyncCredentialResponse{Fault: faultFor(err)}, nil
-	}
-	p.logger.Info("letterboxd account connected", "username", creds.username)
-	return &pluginv1.WatchSyncCredentialResponse{Credentials: creds.proto(), Account: accountProto(creds.username)}, nil
-}
-
-// connectWithCookie accepts a cookie only if the site says it is signed in as
-// this username. Reads go to the typed username's list while writes go to the
-// cookie owner's, so a mismatch would make films added in Silo look removed
-// from the list that is read.
-func (p *Provider) connectWithCookie(ctx context.Context, username, cookie string) (credentials, error) {
-	client, err := p.newClient()
-	if err != nil {
-		return credentials{}, err
-	}
-	client.SetSession(letterboxd.Session{Remember: cookie})
-	owner, err := client.IsSignedInAs(ctx, username)
-	if err != nil {
-		return credentials{}, err
-	}
-	if !owner {
-		return credentials{}, errCookieNotOwner
-	}
-	return credentials{username: username, session: client.Session()}, nil
+	return p.sessions.connect(ctx, req), nil
 }
 
 // RefreshCredentials returns what the connection has: a cookie has nothing to
 // renew with, and a dead one shows when a read or write is refused.
 func (p *Provider) RefreshCredentials(_ context.Context, req *pluginv1.WatchSyncRefreshCredentialsRequest) (*pluginv1.WatchSyncCredentialResponse, error) {
-	stored, ok := credentialsFromContext(req.GetContext())
-	if !ok {
-		return &pluginv1.WatchSyncCredentialResponse{Fault: reconnectFault()}, nil
-	}
-	return &pluginv1.WatchSyncCredentialResponse{Credentials: stored.proto(), Account: accountProto(stored.username)}, nil
+	return p.sessions.refresh(req.GetContext()), nil
 }
 
 // GetAccount reports the connected member from the stored credentials.
 func (p *Provider) GetAccount(_ context.Context, req *pluginv1.WatchSyncGetAccountRequest) (*pluginv1.WatchSyncGetAccountResponse, error) {
-	creds, ok := credentialsFromContext(req.GetContext())
-	if !ok {
-		return &pluginv1.WatchSyncGetAccountResponse{Fault: reconnectFault()}, nil
-	}
-	return &pluginv1.WatchSyncGetAccountResponse{Account: accountProto(creds.username)}, nil
-}
-
-// session is one RPC's signed-in client for a connection.
-type session struct {
-	client   *letterboxd.Client
-	creds    credentials
-	original letterboxd.Session
-}
-
-func (p *Provider) openSession(authCtx *pluginv1.WatchSyncAuthenticatedContext) (*session, *pluginv1.WatchSyncFault) {
-	creds, ok := credentialsFromContext(authCtx)
-	if !ok {
-		return nil, reconnectFault()
-	}
-	client, err := p.newClient()
-	if err != nil {
-		return nil, faultFor(err)
-	}
-	client.SetSession(creds.session)
-	return &session{client: client, creds: creds, original: creds.session}, nil
-}
-
-// updated returns the credentials to persist when the site rotated the
-// session cookie; nil when nothing changed.
-func (s *session) updated() *pluginv1.WatchSyncCredentials {
-	current := s.client.Session()
-	if current == s.original || (current.Current == "" && current.Remember == "") {
-		return nil
-	}
-	creds := s.creds
-	creds.session = current
-	return creds.proto()
+	return p.sessions.account(req.GetContext()), nil
 }
 
 // ListRemoteState returns the watchlist, ratings, or diary over one or more
@@ -241,13 +115,13 @@ func (p *Provider) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncL
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST,
 			"Letterboxd sync provides the watchlist, ratings, and diary, one at a time.")}, nil
 	}
-	sess, fault := p.openSession(req.GetContext())
+	sess, fault := p.sessions.open(req.GetContext())
 	if fault != nil {
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: fault}, nil
 	}
 
 	step, err := p.traversals.step(ctx, traversalRequest{
-		username:  sess.creds.username,
+		username:  sess.username,
 		kind:      kind,
 		pageToken: req.GetPageToken(),
 		cursor:    req.GetCursor(),
@@ -273,12 +147,12 @@ func (p *Provider) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncL
 
 // ApplyEvents changes the Letterboxd watchlist, ratings, and diary.
 func (p *Provider) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest) (*pluginv1.WatchSyncApplyEventsResponse, error) {
-	sess, fault := p.openSession(req.GetContext())
+	sess, fault := p.sessions.open(req.GetContext())
 	if fault != nil {
 		return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
 	}
 	results, batchFault := p.writes.applyBatch(ctx, writeBatch{
-		username: sess.creds.username,
+		username: sess.username,
 		client:   sess.client,
 		// A host without connection settings sends none, which is the
 		// default: off.
@@ -291,12 +165,8 @@ func (p *Provider) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApply
 	return &pluginv1.WatchSyncApplyEventsResponse{Results: results, UpdatedCredentials: sess.updated()}, nil
 }
 
-var (
-	// errCookieInvalid is a cookie connection the site no longer accepts.
-	errCookieInvalid = fmt.Errorf("letterboxd did not accept the cookie: %w", letterboxd.ErrSignedOut)
-	// errCookieNotOwner is a new cookie that is dead or another member's.
-	errCookieNotOwner = errors.New("the cookie is not signed in as this username")
-)
+// errCookieInvalid is a cookie connection the site no longer accepts.
+var errCookieInvalid = fmt.Errorf("letterboxd did not accept the cookie: %w", letterboxd.ErrSignedOut)
 
 func (p *Provider) pageDeadline(ctx context.Context, started time.Time) time.Time {
 	deadline := started.Add(p.pageBudget)
@@ -329,11 +199,6 @@ func newFault(code pluginv1.WatchSyncFaultCode, message string) *pluginv1.WatchS
 	return &pluginv1.WatchSyncFault{Code: code, SafeMessage: message}
 }
 
-func reconnectFault() *pluginv1.WatchSyncFault {
-	return newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL,
-		"The Letterboxd connection is missing its sign-in details; connect Letterboxd again.")
-}
-
 // faultFor maps an error to a fault whose message is safe to show: it never
 // includes page contents or cookies.
 func faultFor(err error) *pluginv1.WatchSyncFault {
@@ -351,9 +216,6 @@ func faultFor(err error) *pluginv1.WatchSyncFault {
 			SafeMessage: "Letterboxd is rate limiting requests.",
 			RetryAfter:  durationpb.New(rateLimit.RetryAfter),
 		}
-	case errors.Is(err, errCookieNotOwner):
-		return newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL,
-			"That cookie is not signed in as this Letterboxd username. Check the username and copy the cookie again.")
 	case errors.Is(err, errCookieInvalid):
 		return newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL,
 			"Letterboxd does not accept this cookie; connect Letterboxd again with a new one.")

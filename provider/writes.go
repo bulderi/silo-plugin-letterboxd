@@ -17,6 +17,12 @@ import (
 )
 
 const (
+	// SettingLogPlays is the connection setting that turns diary logging on.
+	// Silo turns watched export on for every connection by default, and a
+	// diary entry is public and cannot be removed by the plugin, so the
+	// plugin logs plays only when the profile switches this on.
+	SettingLogPlays = "log_plays_in_diary"
+
 	// accountsKey is the instance-state key holding what the plugin keeps per
 	// Letterboxd account, outside the connection's credentials so connecting
 	// again with a new cookie keeps it.

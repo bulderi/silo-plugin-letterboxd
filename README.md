@@ -182,8 +182,9 @@ and FreeBSD arm64.
 
 Bump `version` in `manifest.json`, add the changes to
 [CHANGELOG.md](CHANGELOG.md), and push a matching tag (`v0.5.0`). The release
-workflow builds every platform, publishes the binaries with `checksums.txt`,
-and commits the new `index.json` to `main`.
+workflow takes the release notes from the version's `CHANGELOG.md` section,
+builds every platform, publishes the binaries with `checksums.txt`, and
+commits the new `index.json` to `main`.
 
 ## Contributing
 

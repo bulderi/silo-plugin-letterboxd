@@ -3,6 +3,24 @@
 Notable changes to the Letterboxd watch-provider plugin. Versions follow
 `version` in `manifest.json`; each release is tagged `v<version>`.
 
+## 0.5.3 — 2026-12-10
+
+- Active page tokens are checked out exclusively, so concurrent requests with
+  the same token cannot race on an in-flight list read.
+- Known `letterboxd:<lid>` keys keep their cached film slugs and UIDs past the
+  180-day refresh lifetime, so writes keep loading CSRF cookies from film
+  pages instead of falling back to the front page.
+- A `403` while checking a day's diary page before logging a play now verifies
+  whether the cookie is still accepted and asks to reconnect if it died,
+  instead of reporting a permission error.
+- A `403` on a later page of a multi-page private watchlist now asks for a new
+  cookie instead of failing with a permission error.
+- The film cache loads its shards lazily on the first film lookup, avoiding
+  unnecessary instance-state reads on expired page tokens or rejected events.
+- Consolidated `provider/` and `letterboxd/` modules (write pipeline and diary
+  export, session auth, per-list read policies, and direct/FlareSolverr
+  response handling) and expanded black-box test coverage for `letterboxd`.
+
 ## 0.5.2 — 2026-11-19
 
 - Releases include binaries for FreeBSD amd64 and FreeBSD arm64.

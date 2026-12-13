@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -57,7 +58,7 @@ const maxHeadingBytes = 4096
 
 var (
 	personPattern    = regexp.MustCompile(`person\s*=\s*\{\s*username:`)
-	imdbPattern      = regexp.MustCompile(`imdb\.com/title/(tt\d+)`)
+	imdbTitlePattern = regexp.MustCompile(`^/title/(tt\d+)(?:/|$)`)
 	shortLinkPattern = regexp.MustCompile(`https://boxd\.it/([A-Za-z0-9]+)"`)
 	nameYearPattern  = regexp.MustCompile(`^(.*\S)\s+\((\d{4})\)$`)
 	lidPattern       = regexp.MustCompile(`^[A-Za-z0-9]+$`)
@@ -312,6 +313,10 @@ loop:
 				film.Slug = slugFromFilmURL(attr(tok.Attr, "content"))
 			case tok.Data == "meta" && attr(tok.Attr, "property") == "og:title" && film.Title == "":
 				film.Title, film.Year = TitleYear(attr(tok.Attr, "content"))
+			case tok.Data == "a" && film.IMDbID == "":
+				if id := imdbIDFromURL(attr(tok.Attr, "href")); id != "" {
+					film.IMDbID = id
+				}
 			case attr(tok.Attr, "data-component-class") == "LazyPoster":
 				if poster, ok := posterFromAttrs(tok.Attr); ok {
 					posters = append(posters, poster)
@@ -341,9 +346,6 @@ loop:
 	}
 	if !ValidLID(film.LID) {
 		return FilmPage{}, ErrUnexpectedPage
-	}
-	if m := imdbPattern.FindSubmatch(body); m != nil {
-		film.IMDbID = string(m[1])
 	}
 	if n, err := strconv.Atoi(film.TMDBID); err != nil || n <= 0 {
 		film.TMDBID, film.TMDBType = "", ""
@@ -391,6 +393,24 @@ func slugFromFilmURL(raw string) string {
 		return ""
 	}
 	return slug
+}
+
+// imdbIDFromURL extracts an IMDb title ID (e.g. "tt5550001") from an http(s)
+// imdb.com link, rejecting lookalike hosts such as evilimdb.com.
+func imdbIDFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "imdb.com" && !strings.HasSuffix(host, ".imdb.com") {
+		return ""
+	}
+	m := imdbTitlePattern.FindStringSubmatch(u.Path)
+	if m == nil {
+		return ""
+	}
+	return m[1]
 }
 
 // settingsUsername is the value of the settings page's username field, or ""

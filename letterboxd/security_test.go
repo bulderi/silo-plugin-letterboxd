@@ -379,4 +379,19 @@ func TestSecurityParserHardening(t *testing.T) {
 			t.Errorf("secrets leaked in person block: %s", info.PersonBlock)
 		}
 	})
+
+	t.Run("IMDb ID ignores lookalike hosts", func(t *testing.T) {
+		page := `<html><head><meta property="og:url" content="https://letterboxd.com/film/x-film/"></head>` +
+			`<body><input value="https://boxd.it/Q9z">` +
+			`<a href="https://evilimdb.com/title/tt9999999/">Fake</a>` +
+			`<a href="https://www.imdb.com/title/tt1234567/maindetails">Real</a></body></html>`
+		client := clientServing(t, map[string][]byte{"/film/x-film/": []byte(page)})
+		film, err := client.Film(ctx, "x-film")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if film.IMDbID != "tt1234567" {
+			t.Fatalf("IMDbID = %q, want tt1234567", film.IMDbID)
+		}
+	})
 }

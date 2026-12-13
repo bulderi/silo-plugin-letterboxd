@@ -13,7 +13,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -37,6 +36,7 @@ type Package struct {
 	Manifest     *pluginv1.PluginManifest `json:"manifest"`
 	RepoURL      string                   `json:"repo_url,omitempty"`
 	ChecksumsURL string                   `json:"checksums_url,omitempty"`
+	BundleURL    string                   `json:"bundle_url,omitempty"`
 	Binaries     map[string]Binary        `json:"binaries,omitempty"`
 }
 
@@ -59,7 +59,7 @@ type Options struct {
 	Repository string
 	// Tag is the release tag, which must be "v" plus the manifest version.
 	Tag string
-	// DistDir holds plugin-<os>-<arch> binaries and checksums.txt.
+	// DistDir holds plugin-<os>-<arch> binaries, checksums.txt, and plugin.sigstore.json.
 	DistDir string
 }
 
@@ -77,7 +77,12 @@ func Build(opts Options) (*Index, error) {
 	if want := "v" + manifest.GetVersion(); opts.Tag != want {
 		return nil, fmt.Errorf("tag %q does not match manifest version %q", opts.Tag, manifest.GetVersion())
 	}
-	checksumsFile, err := os.Open(filepath.Join(opts.DistDir, "checksums.txt"))
+	root, err := os.OpenRoot(opts.DistDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	checksumsFile, err := root.Open("checksums.txt")
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +104,7 @@ func Build(opts Options) (*Index, error) {
 		if !ok {
 			return nil, fmt.Errorf("checksums.txt has no entry for %s", name)
 		}
-		got, err := fileSHA256(filepath.Join(opts.DistDir, name))
+		got, err := fileSHA256(root, name)
 		if err != nil {
 			return nil, err
 		}
@@ -111,6 +116,13 @@ func Build(opts Options) (*Index, error) {
 	if len(binaries) == 0 {
 		return nil, fmt.Errorf("manifest declares no supported platforms")
 	}
+	bundleInfo, err := root.Stat("plugin.sigstore.json")
+	if err != nil {
+		return nil, err
+	}
+	if bundleInfo.IsDir() || bundleInfo.Size() == 0 {
+		return nil, fmt.Errorf("plugin.sigstore.json must be a non-empty file")
+	}
 
 	// The checksum belongs to each platform binary; the manifest's own field
 	// is a build-time placeholder.
@@ -119,6 +131,7 @@ func Build(opts Options) (*Index, error) {
 		Manifest:     manifest,
 		RepoURL:      "https://github.com/" + opts.Repository,
 		ChecksumsURL: base + "checksums.txt",
+		BundleURL:    base + "plugin.sigstore.json",
 		Binaries:     binaries,
 	}}}, nil
 }
@@ -157,8 +170,8 @@ func ParseChecksums(r io.Reader) (map[string]string, error) {
 	return checksums, scanner.Err()
 }
 
-func fileSHA256(path string) (string, error) {
-	file, err := os.Open(path)
+func fileSHA256(root *os.Root, name string) (string, error) {
+	file, err := root.Open(name)
 	if err != nil {
 		return "", err
 	}

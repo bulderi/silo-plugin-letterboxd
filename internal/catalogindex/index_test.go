@@ -24,8 +24,8 @@ func readManifest(t *testing.T) []byte {
 	return data
 }
 
-// writeDist creates fake release binaries for every platform in the manifest
-// and a matching checksums.txt.
+// writeDist creates fake release binaries for every platform in the manifest,
+// a matching checksums.txt, and a stub Sigstore bundle.
 func writeDist(t *testing.T, manifestJSON []byte) (dir string, tag string) {
 	t.Helper()
 	manifest, err := publicmanifest.Load(manifestJSON)
@@ -46,6 +46,9 @@ func writeDist(t *testing.T, manifestJSON []byte) (dir string, tag string) {
 	if err := os.WriteFile(filepath.Join(dir, "checksums.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "plugin.sigstore.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	return dir, "v" + manifest.GetVersion()
 }
 
@@ -58,6 +61,7 @@ type siloRepositoryIndex struct {
 		RepoURL      string                   `json:"repo_url,omitempty"`
 		ArchiveURL   string                   `json:"archive_url,omitempty"`
 		ChecksumsURL string                   `json:"checksums_url,omitempty"`
+		BundleURL    string                   `json:"bundle_url,omitempty"`
 		Binaries     map[string]struct {
 			URL      string `json:"url"`
 			Checksum string `json:"checksum"`
@@ -106,6 +110,9 @@ func TestIndexDecodesTheWaySiloReadsIt(t *testing.T) {
 	if entry.ChecksumsURL != base+"checksums.txt" {
 		t.Errorf("checksums_url = %q", entry.ChecksumsURL)
 	}
+	if entry.BundleURL != base+"plugin.sigstore.json" {
+		t.Errorf("bundle_url = %q", entry.BundleURL)
+	}
 	if len(entry.Binaries) != len(want.GetSupportedPlatforms()) {
 		t.Fatalf("binaries = %v", entry.Binaries)
 	}
@@ -153,6 +160,11 @@ func TestBuildRefusesMismatches(t *testing.T) {
 				}
 			}
 			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(strings.Join(kept, "\n")), 0o644); err != nil {
+				panic(err)
+			}
+		},
+		"signature bundle missing": func(dist string, _ *Options) {
+			if err := os.Remove(filepath.Join(dist, "plugin.sigstore.json")); err != nil {
 				panic(err)
 			}
 		},
@@ -219,6 +231,9 @@ func TestCommittedIndex(t *testing.T) {
 	base := "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v" + entry.Manifest.GetVersion() + "/"
 	if entry.RepoURL != "https://github.com/bulderi/silo-plugin-letterboxd" || entry.ChecksumsURL != base+"checksums.txt" {
 		t.Fatalf("repo_url %q, checksums_url %q", entry.RepoURL, entry.ChecksumsURL)
+	}
+	if entry.BundleURL != "" && entry.BundleURL != base+"plugin.sigstore.json" {
+		t.Fatalf("bundle_url %q, want %q", entry.BundleURL, base+"plugin.sigstore.json")
 	}
 	for _, p := range entry.Manifest.GetSupportedPlatforms() {
 		bin, ok := entry.Binaries[p.GetOs()+"/"+p.GetArch()]

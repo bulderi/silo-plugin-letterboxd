@@ -3,6 +3,27 @@
 Notable changes to the Letterboxd watch-provider plugin. Versions follow
 `version` in `manifest.json`; each release is tagged `v<version>`.
 
+## 1.0.0 — 2026-12-13
+
+First stable release.
+
+- Signed release binaries with Sigstore build provenance (`plugin.sigstore.json`)
+  and advertised `bundle_url` in `index.json` so Silo verifies release
+  provenance on install.
+- Built with Go 1.27.5 and updated dependencies (`silo-plugin-sdk` v0.40.0,
+  `google.golang.org/grpc` v1.86.0, `golang.org/x/net` v0.65.0,
+  `golang.org/x/crypto` v0.61.0, `golang.org/x/sys` v0.51.0,
+  `golang.org/x/text` v0.45.0), resolving Go standard library and `x/net`
+  security advisories.
+- Confined release index generation file access with `os.OpenRoot`, enforced
+  fail-closed response size limits, same-origin FlareSolverr redirects, and
+  credential-free transport errors, and added HTML parser fuzz tests, security
+  regression tests, and bounds-checked `int32` conversions.
+- Hardened CI and release workflows with `govulncheck`, `golangci-lint` v2
+  configuration, `actionlint`, `zizmor`, reproducible release build
+  verification, Dependabot, and isolated Sigstore-verified release publishing
+  (`guard` → `build` → `attest` → `release`).
+
 ## 0.5.4 — 2026-12-10
 
 - Refusal probes during `ApplyEvents` now load their CSRF cookie from the

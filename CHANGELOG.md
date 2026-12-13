@@ -3,6 +3,21 @@
 Notable changes to the Letterboxd watch-provider plugin. Versions follow
 `version` in `manifest.json`; each release is tagged `v<version>`.
 
+## 1.0.1 — 2026-12-13
+
+- Validated IMDb film-page links with `url.Parse` host and subdomain-label
+  checks instead of an unanchored regex, rejecting lookalike and malformed
+  hosts (resolving the CodeQL alert).
+- Guarded self-closing `<tr class="diary-entry-row"/>` tokens in
+  `parseDiaryPage` and tightened `sameOrigin` userinfo comparison for
+  credentialed FlareSolverr redirects.
+- Deduplicated bounded response reads, redirect validation, slug checks, and
+  FlareSolverr test setup, and tightened `TestCommittedIndex` to require
+  `bundle_url`.
+- Fixed a release `guard` `SIGPIPE` bug, enforced strict SemVer 2.0.0 tag
+  validation, aligned the CI and release Go toolchain with `go.mod` and
+  `GOTOOLCHAIN=local`, and switched workflows to `ubuntu-latest`.
+
 ## 1.0.0 — 2026-12-13
 
 First stable release.

@@ -52,6 +52,9 @@ type FilmPage struct {
 	IMDbID   string
 }
 
+// maxHeadingBytes bounds text accumulated from an unclosed heading tag.
+const maxHeadingBytes = 4096
+
 var (
 	personPattern    = regexp.MustCompile(`person\s*=\s*\{\s*username:`)
 	imdbPattern      = regexp.MustCompile(`imdb\.com/title/(tt\d+)`)
@@ -65,7 +68,7 @@ var (
 	// a ratings page's heading. The heading names a guest's view of the
 	// member, so it reads the same for the member signed in.
 	ratedCountPattern = regexp.MustCompile(`\bwatched\s+([\d,]+)\s+films?\b`)
-	quotedValue       = regexp.MustCompile(`"[^"]*"`)
+	quotedValue       = regexp.MustCompile(`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`)
 	tokenLikeWord     = regexp.MustCompile(`\b[A-Za-z0-9_\-]{24,}\b`)
 )
 
@@ -132,7 +135,6 @@ func parseListPage(body []byte, ratings bool) (ListPage, error) {
 	page := ListPage{Total: -1}
 	z := html.NewTokenizer(bytes.NewReader(body))
 	gridDepth := 0
-	sawGrid := false
 	// gridFilms is the number of films when the current grid item started,
 	// so a rating is only ever given to that item's own poster.
 	gridFilms := 0
@@ -152,21 +154,24 @@ func parseListPage(body []byte, ratings bool) (ListPage, error) {
 					}
 				}
 			}
-			if !sawGrid && page.Total != 0 {
+			if len(page.Films) == 0 && page.Total != 0 {
 				return ListPage{}, ErrUnexpectedPage
 			}
 			return page, nil
 		case html.TextToken:
-			if inHeading {
-				heading.Write(z.Text())
+			if inHeading && heading.Len() < maxHeadingBytes {
+				text := z.Text()
+				if rem := maxHeadingBytes - heading.Len(); len(text) > rem {
+					text = text[:rem]
+				}
+				heading.Write(text)
 			}
 		case html.StartTagToken, html.SelfClosingTagToken:
 			tok := z.Token()
 			class := attr(tok.Attr, "class")
 			switch {
-			case tok.Data == "li" && hasClass(class, "griditem"):
+			case tok.Data == "li" && hasClass(class, "griditem") && tt == html.StartTagToken:
 				gridDepth++
-				sawGrid = true
 				gridFilms = len(page.Films)
 			case gridDepth > 0 && attr(tok.Attr, "data-component-class") == "LazyPoster":
 				poster, ok := posterFromAttrs(tok.Attr)
@@ -330,17 +335,17 @@ loop:
 		}
 	}
 	if film.LID == "" {
-		if m := shortLinkPattern.FindSubmatch(body); m != nil {
+		if m := shortLinkPattern.FindSubmatch(body); m != nil && ValidLID(string(m[1])) {
 			film.LID = string(m[1])
 		}
 	}
-	if film.LID == "" {
+	if !ValidLID(film.LID) {
 		return FilmPage{}, ErrUnexpectedPage
 	}
 	if m := imdbPattern.FindSubmatch(body); m != nil {
 		film.IMDbID = string(m[1])
 	}
-	if _, err := strconv.Atoi(film.TMDBID); err != nil {
+	if n, err := strconv.Atoi(film.TMDBID); err != nil || n <= 0 {
 		film.TMDBID, film.TMDBType = "", ""
 	}
 	return film, nil
@@ -362,7 +367,7 @@ func posterFromAttrs(attrs []html.Attribute) (Poster, bool) {
 	if slug == "" {
 		slug = slugFromFilmURL(attr(attrs, "data-item-link"))
 	}
-	if slug == "" {
+	if slug == "" || slug == "." || slug == ".." || strings.ContainsAny(slug, "/?#") {
 		return Poster{}, false
 	}
 	name := attr(attrs, "data-item-full-display-name")
@@ -379,7 +384,13 @@ func slugFromFilmURL(raw string) string {
 		return ""
 	}
 	slug, _, _ := strings.Cut(rest, "/")
-	return strings.TrimSpace(slug)
+	slug, _, _ = strings.Cut(slug, "?")
+	slug, _, _ = strings.Cut(slug, "#")
+	slug = strings.TrimSpace(slug)
+	if slug == "." || slug == ".." {
+		return ""
+	}
+	return slug
 }
 
 // settingsUsername is the value of the settings page's username field, or ""
@@ -437,7 +448,7 @@ func redactPersonBlock(body []byte, username string) string {
 		rest = rest[:end+2]
 	}
 	redacted := quotedValue.ReplaceAllFunc(rest, func(v []byte) []byte {
-		if username != "" && strings.EqualFold(string(v), `"`+username+`"`) {
+		if username != "" && (strings.EqualFold(string(v), `"`+username+`"`) || strings.EqualFold(string(v), `'`+username+`'`)) {
 			return v
 		}
 		return []byte(`"…"`)

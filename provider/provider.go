@@ -312,7 +312,7 @@ func decodeCredentials(ctx *pluginv1.WatchSyncAuthenticatedContext) (credentials
 		// proto stored the remember-me cookie twice; there is no session cookie.
 		current = ""
 	}
-	if username == "" || (current == "" && remember == "") {
+	if !usernamePattern.MatchString(username) || (current == "" && remember == "") {
 		return credentials{}, false
 	}
 	return credentials{

@@ -1355,3 +1355,22 @@ func TestWarningsStayUnderHostLimit(t *testing.T) {
 		t.Fatalf("oversized warning = %v, fault = %v", warnings, fault)
 	}
 }
+
+func TestStoredInvalidUsernameIsRejected(t *testing.T) {
+	h := newHarness(t)
+	badCreds := &pluginv1.WatchSyncCredentials{
+		AccessToken:      "cookie-value",
+		RefreshToken:     "cookie-value",
+		SecretAttributes: map[string]string{"username": "../settings"},
+	}
+	resp, err := h.p.ListRemoteState(context.Background(), &pluginv1.WatchSyncListRemoteStateRequest{
+		Context:    &pluginv1.WatchSyncAuthenticatedContext{Credentials: badCreds},
+		StateKinds: []pluginv1.WatchSyncRemoteStateKind{pluginv1.WatchSyncRemoteStateKind_WATCH_SYNC_REMOTE_STATE_KIND_WATCHLIST},
+	})
+	if err != nil || resp.GetFault() == nil || resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
+		t.Fatalf("resp = %v, err = %v; want INVALID_CREDENTIAL fault", resp, err)
+	}
+	if n := len(h.site.Requests()); n != 0 {
+		t.Fatalf("invalid stored username sent %d requests, want 0", n)
+	}
+}

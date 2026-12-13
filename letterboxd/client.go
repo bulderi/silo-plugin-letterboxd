@@ -211,7 +211,13 @@ func stayOnSite(base *url.URL) func(*http.Request, []*http.Request) error {
 }
 
 func sameOrigin(base, target *url.URL) bool {
-	return target != nil && target.Scheme == base.Scheme && target.Host == base.Host
+	if base == nil || target == nil || base.Scheme == "" || base.Host == "" || target.Opaque != "" {
+		return false
+	}
+	if base.User == nil && target.User != nil {
+		return false
+	}
+	return target.Scheme == base.Scheme && target.Host == base.Host
 }
 
 // ParseRememberCookie returns the remember-me cookie's value from what a member
@@ -431,7 +437,7 @@ func (c *Client) ReadList(ctx context.Context, kind ListKind, username string) (
 }
 
 func (c *Client) fetchListPage(ctx context.Context, name, path string, solvable bool, parse func([]byte) (ListPage, error)) (ListPage, error) {
-	if !strings.HasPrefix(path, "/") || strings.Contains(path, "//") {
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "//") || strings.Contains(path, `\`) {
 		return ListPage{}, fmt.Errorf("%s path %q: %w", name, path, ErrUnexpectedPage)
 	}
 	get := c.get
@@ -904,18 +910,22 @@ func (c *Client) send(ctx context.Context, r request) (response, error) {
 	if r.referer != "" {
 		req.Header.Set("referer", r.referer)
 	}
+	cleanPath, _, _ := strings.Cut(r.path, "?")
 	c.http.SetFollowRedirect(r.follow)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return response{}, ctxErr
 		}
-		return response{}, fmt.Errorf("letterboxd %s %s: %w", r.method, r.path, err)
+		return response{}, fmt.Errorf("letterboxd %s %s: %w", r.method, cleanPath, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
-		return response{}, fmt.Errorf("read letterboxd %s %s: %w", r.method, r.path, err)
+		return response{}, fmt.Errorf("read letterboxd %s %s: %w", r.method, cleanPath, err)
+	}
+	if len(raw) > maxBodyBytes {
+		return response{}, fmt.Errorf("letterboxd %s %s response exceeded %d bytes", r.method, cleanPath, maxBodyBytes)
 	}
 	final := r.path
 	if resp.Request != nil && resp.Request.URL != nil {

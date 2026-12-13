@@ -35,9 +35,22 @@ func NewFlareSolverr(raw string) (*FlareSolverr, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("FlareSolverr URL is not an http(s) address")
 	}
+	base := *u
 	// The service gets at most solverTimeout per page; the rest is for its answer,
 	// so a service that hangs cannot stall a call that has no deadline.
-	return &FlareSolverr{endpoint: u.String() + "/v1", http: &http.Client{Timeout: solverTimeout + 15*time.Second}}, nil
+	hc := &http.Client{
+		Timeout: solverTimeout + 15*time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirects {
+				return fmt.Errorf("flaresolverr stopped after %d redirects", maxRedirects)
+			}
+			if !sameOrigin(&base, req.URL) {
+				return errors.New("flaresolverr redirected to another site")
+			}
+			return nil
+		},
+	}
+	return &FlareSolverr{endpoint: u.String() + "/v1", http: hc}, nil
 }
 
 type solverAnswer struct {
@@ -67,7 +80,7 @@ func (f *FlareSolverr) get(ctx context.Context, pageURL string) (int, *url.URL, 
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, errors.New("flaresolverr request could not be built")
 	}
 	req.Header.Set("content-type", "application/json")
 	resp, err := f.http.Do(req)
@@ -75,13 +88,22 @@ func (f *FlareSolverr) get(ctx context.Context, pageURL string) (int, *url.URL, 
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return 0, nil, nil, ctxErr
 		}
+		// Unwrap *url.Error so f.endpoint (which may carry credentials or a
+		// secret path prefix) never appears in logs or returned errors.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return 0, nil, nil, fmt.Errorf("flaresolverr: %w", urlErr.Err)
+		}
 		return 0, nil, nil, fmt.Errorf("flaresolverr: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	// The markup arrives escaped inside JSON, so allow for some growth.
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*maxBodyBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*maxBodyBytes+1))
 	if err != nil {
 		return 0, nil, nil, fmt.Errorf("read flaresolverr answer: %w", err)
+	}
+	if len(raw) > 2*maxBodyBytes {
+		return 0, nil, nil, errors.New("flaresolverr answer exceeded size limit")
 	}
 	var answer solverAnswer
 	if err := json.Unmarshal(raw, &answer); err != nil {
@@ -89,6 +111,9 @@ func (f *FlareSolverr) get(ctx context.Context, pageURL string) (int, *url.URL, 
 	}
 	if answer.Status != "ok" {
 		return 0, nil, nil, fmt.Errorf("flaresolverr: %s", answer.Message)
+	}
+	if len(answer.Solution.Response) > maxBodyBytes {
+		return 0, nil, nil, errors.New("flaresolverr page exceeded size limit")
 	}
 	final, err := url.Parse(answer.Solution.URL)
 	if err != nil {

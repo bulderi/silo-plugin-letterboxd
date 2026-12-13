@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,6 +15,12 @@ import (
 // solverTimeout is how long FlareSolverr may spend on one page when the
 // context sets no earlier deadline.
 const solverTimeout = 60 * time.Second
+
+var (
+	errSolverTooManyRedirects = fmt.Errorf("flaresolverr stopped after %d redirects", maxRedirects)
+	errSolverCrossOrigin      = errors.New("flaresolverr redirected to another site")
+	errSolverAnswerLimit      = errors.New("exceeded size limit")
+)
 
 // FlareSolverr loads pages in a real browser through a FlareSolverr service
 // (https://github.com/FlareSolverr/FlareSolverr). It is for a server whose IP
@@ -41,13 +46,7 @@ func NewFlareSolverr(raw string) (*FlareSolverr, error) {
 	hc := &http.Client{
 		Timeout: solverTimeout + 15*time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxRedirects {
-				return fmt.Errorf("flaresolverr stopped after %d redirects", maxRedirects)
-			}
-			if !sameOrigin(&base, req.URL) {
-				return errors.New("flaresolverr redirected to another site")
-			}
-			return nil
+			return validateRedirect(&base, req.URL, len(via), errSolverTooManyRedirects, errSolverCrossOrigin)
 		},
 	}
 	return &FlareSolverr{endpoint: u.String() + "/v1", http: hc}, nil
@@ -98,12 +97,9 @@ func (f *FlareSolverr) get(ctx context.Context, pageURL string) (int, *url.URL, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	// The markup arrives escaped inside JSON, so allow for some growth.
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*maxBodyBytes+1))
+	raw, err := readBoundedBody(resp.Body, 2*maxBodyBytes, errSolverAnswerLimit)
 	if err != nil {
 		return 0, nil, nil, fmt.Errorf("read flaresolverr answer: %w", err)
-	}
-	if len(raw) > 2*maxBodyBytes {
-		return 0, nil, nil, errors.New("flaresolverr answer exceeded size limit")
 	}
 	var answer solverAnswer
 	if err := json.Unmarshal(raw, &answer); err != nil {
@@ -151,7 +147,7 @@ func (c *Client) solve(ctx context.Context, path string, follow bool) (response,
 	// The browser follows redirects; the client follows them only when asked
 	// and never off the site.
 	if !sameOrigin(c.base, final) {
-		return response{}, errors.New("letterboxd redirected to another site")
+		return response{}, errCrossOriginTarget
 	}
 	if !follow && final.EscapedPath() != path && final.Path != path {
 		return response{}, &StatusError{Method: http.MethodGet, Path: path, Status: http.StatusFound}

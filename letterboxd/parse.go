@@ -246,7 +246,7 @@ func parseDiaryPage(body []byte) (ListPage, error) {
 				rowDepth++
 			}
 			switch {
-			case tok.Data == "tr" && hasClass(class, "diary-entry-row") && rowDepth == 0:
+			case tok.Data == "tr" && hasClass(class, "diary-entry-row") && rowDepth == 0 && tt == html.StartTagToken:
 				rowDepth = 1
 				entry = Poster{ViewingID: strings.TrimSpace(attr(tok.Attr, "data-viewing-id"))}
 				sawPoster = false
@@ -369,7 +369,7 @@ func posterFromAttrs(attrs []html.Attribute) (Poster, bool) {
 	if slug == "" {
 		slug = slugFromFilmURL(attr(attrs, "data-item-link"))
 	}
-	if slug == "" || slug == "." || slug == ".." || strings.ContainsAny(slug, "/?#") {
+	if !validSlug(slug) {
 		return Poster{}, false
 	}
 	name := attr(attrs, "data-item-full-display-name")
@@ -389,10 +389,16 @@ func slugFromFilmURL(raw string) string {
 	slug, _, _ = strings.Cut(slug, "?")
 	slug, _, _ = strings.Cut(slug, "#")
 	slug = strings.TrimSpace(slug)
-	if slug == "." || slug == ".." {
+	if !validSlug(slug) {
 		return ""
 	}
 	return slug
+}
+
+// validSlug reports whether s is a non-empty film slug without path or URL
+// delimiters.
+func validSlug(s string) bool {
+	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/?#")
 }
 
 // imdbIDFromURL extracts an IMDb title ID (e.g. "tt5550001") from an http(s)

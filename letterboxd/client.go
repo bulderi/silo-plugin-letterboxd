@@ -195,29 +195,50 @@ func New(opts Options) (*Client, error) {
 // probeLID is a film ID that cannot exist; see SessionCanWrite.
 const probeLID = "zZzZzZzZzZzZzZzZ"
 
+var (
+	errTooManyRedirects  = fmt.Errorf("stopped after %d redirects", maxRedirects)
+	errCrossOriginTarget = errors.New("letterboxd redirected to another site")
+	errBodyLimit         = fmt.Errorf("response exceeded %d bytes", maxBodyBytes)
+)
+
 // stayOnSite refuses a redirect that leaves the base scheme and host. The
 // client's cookie jar matches on the domain alone and ignores Secure, so this
 // is what keeps the session cookies off plain HTTP.
 func stayOnSite(base *url.URL) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
-		if len(via) >= maxRedirects {
-			return fmt.Errorf("stopped after %d redirects", maxRedirects)
-		}
-		if !sameOrigin(base, req.URL) {
-			return errors.New("letterboxd redirected to another site")
-		}
-		return nil
+		return validateRedirect(base, req.URL, len(via), errTooManyRedirects, errCrossOriginTarget)
 	}
+}
+
+func validateRedirect(base, target *url.URL, hops int, errTooMany, errCrossOrigin error) error {
+	if hops >= maxRedirects {
+		return errTooMany
+	}
+	if !sameOrigin(base, target) {
+		return errCrossOrigin
+	}
+	return nil
 }
 
 func sameOrigin(base, target *url.URL) bool {
 	if base == nil || target == nil || base.Scheme == "" || base.Host == "" || target.Opaque != "" {
 		return false
 	}
-	if base.User == nil && target.User != nil {
+	if (base.User == nil) != (target.User == nil) || (base.User != nil && base.User.String() != target.User.String()) {
 		return false
 	}
 	return target.Scheme == base.Scheme && target.Host == base.Host
+}
+
+func readBoundedBody(r io.Reader, limit int64, errLimit error) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, errLimit
+	}
+	return raw, nil
 }
 
 // ParseRememberCookie returns the remember-me cookie's value from what a member
@@ -920,12 +941,9 @@ func (c *Client) send(ctx context.Context, r request) (response, error) {
 		return response{}, fmt.Errorf("letterboxd %s %s: %w", r.method, cleanPath, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	raw, err := readBoundedBody(resp.Body, maxBodyBytes, errBodyLimit)
 	if err != nil {
 		return response{}, fmt.Errorf("read letterboxd %s %s: %w", r.method, cleanPath, err)
-	}
-	if len(raw) > maxBodyBytes {
-		return response{}, fmt.Errorf("letterboxd %s %s response exceeded %d bytes", r.method, cleanPath, maxBodyBytes)
 	}
 	final := r.path
 	if resp.Request != nil && resp.Request.URL != nil {

@@ -15,6 +15,34 @@ import (
 	"github.com/bulderi/silo-plugin-letterboxd/letterboxd"
 )
 
+func newChallengedSite(t *testing.T) *fakesite.Site {
+	t.Helper()
+	site := fakesite.New(t)
+	site.AddFilms(quietHarbor)
+	site.Challenge("/film/the-quiet-harbor/", true)
+	return site
+}
+
+func clientWithSolver(t *testing.T, site *fakesite.Site, solverURL string) *letterboxd.Client {
+	t.Helper()
+	solver, err := letterboxd.NewFlareSolverr(solverURL)
+	if err != nil {
+		t.Fatalf("NewFlareSolverr: %v", err)
+	}
+	client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL, FlareSolverr: solver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func newChallengedSolverClient(t *testing.T, site *fakesite.Site, handler http.HandlerFunc) *letterboxd.Client {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return clientWithSolver(t, site, srv.URL)
+}
+
 func TestSecurityRedirectOriginConfinement(t *testing.T) {
 	ctx := context.Background()
 
@@ -37,12 +65,9 @@ func TestSecurityRedirectOriginConfinement(t *testing.T) {
 	})
 
 	t.Run("FlareSolverr solution URL rejects scheme change and userinfo", func(t *testing.T) {
-		site := fakesite.New(t)
-		site.AddFilms(quietHarbor)
-		site.Challenge("/film/the-quiet-harbor/", true)
-
+		site := newChallengedSite(t)
 		var finalURL string
-		solverSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		client := newChallengedSolverClient(t, site, func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": "ok",
 				"solution": map[string]any{
@@ -51,17 +76,7 @@ func TestSecurityRedirectOriginConfinement(t *testing.T) {
 					"response": string(fixture(t, "film_movie.html")),
 				},
 			})
-		}))
-		defer solverSrv.Close()
-
-		solver, err := letterboxd.NewFlareSolverr(solverSrv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL, FlareSolverr: solver})
-		if err != nil {
-			t.Fatal(err)
-		}
+		})
 
 		for name, candidate := range map[string]string{
 			"scheme change": strings.Replace(site.URL, "http://", "https://", 1) + "/film/the-quiet-harbor/",
@@ -76,9 +91,7 @@ func TestSecurityRedirectOriginConfinement(t *testing.T) {
 	})
 
 	t.Run("FlareSolverr endpoint refuses cross-origin redirect", func(t *testing.T) {
-		site := fakesite.New(t)
-		site.AddFilms(quietHarbor)
-		site.Challenge("/film/the-quiet-harbor/", true)
+		site := newChallengedSite(t)
 
 		otherHit := false
 		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -87,19 +100,9 @@ func TestSecurityRedirectOriginConfinement(t *testing.T) {
 		}))
 		defer other.Close()
 
-		solverSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := newChallengedSolverClient(t, site, func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, other.URL+"/v1", http.StatusTemporaryRedirect)
-		}))
-		defer solverSrv.Close()
-
-		solver, err := letterboxd.NewFlareSolverr(solverSrv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL, FlareSolverr: solver})
-		if err != nil {
-			t.Fatal(err)
-		}
+		})
 		if _, err := client.Film(ctx, "the-quiet-harbor"); !errors.Is(err, letterboxd.ErrChallenge) {
 			t.Fatalf("off-origin solver redirect = %v, want ErrChallenge", err)
 		}
@@ -107,13 +110,46 @@ func TestSecurityRedirectOriginConfinement(t *testing.T) {
 			t.Fatal("FlareSolverr client followed redirect to another origin")
 		}
 	})
+
+	t.Run("FlareSolverr credentialed endpoint refuses altered userinfo redirect", func(t *testing.T) {
+		site := newChallengedSite(t)
+		var redirectTarget string
+		hits := 0
+		solverSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			http.Redirect(w, r, redirectTarget, http.StatusTemporaryRedirect)
+		}))
+		defer solverSrv.Close()
+
+		credURL := strings.Replace(solverSrv.URL, "http://", "http://solver:super-secret@", 1)
+		client := clientWithSolver(t, site, credURL)
+
+		for name, target := range map[string]string{
+			"different user":     strings.Replace(solverSrv.URL, "http://", "http://other:super-secret@", 1) + "/v1",
+			"different password": strings.Replace(solverSrv.URL, "http://", "http://solver:wrong-pass@", 1) + "/v1",
+			"stripped userinfo":  solverSrv.URL + "/v1",
+		} {
+			hits = 0
+			redirectTarget = target
+			_, err := client.Film(ctx, "the-quiet-harbor")
+			if !errors.Is(err, letterboxd.ErrChallenge) || !strings.Contains(err.Error(), "another site") {
+				t.Errorf("%s: err = %v, want ErrChallenge wrapping off-site error", name, err)
+			}
+			if hits != 1 {
+				t.Errorf("%s: solver received %d requests, want 1", name, hits)
+			}
+			for _, secret := range []string{"super-secret", "wrong-pass"} {
+				if err != nil && strings.Contains(err.Error(), secret) {
+					t.Errorf("%s: error leaked %q: %v", name, secret, err)
+				}
+			}
+		}
+	})
 }
 
 func TestSecurityFlareSolverrCredentialRedaction(t *testing.T) {
 	ctx := context.Background()
-	site := fakesite.New(t)
-	site.AddFilms(quietHarbor)
-	site.Challenge("/film/the-quiet-harbor/", true)
+	site := newChallengedSite(t)
 
 	// Reserve and close a local listener so connections fail deterministically.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -142,15 +178,8 @@ func TestSecurityFlareSolverrCredentialRedaction(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			solver, err := letterboxd.NewFlareSolverr(tc.rawURL)
-			if err != nil {
-				t.Fatalf("NewFlareSolverr: %v", err)
-			}
-			client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL, FlareSolverr: solver})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = client.Film(ctx, "the-quiet-harbor")
+			client := clientWithSolver(t, site, tc.rawURL)
+			_, err := client.Film(ctx, "the-quiet-harbor")
 			if !errors.Is(err, letterboxd.ErrChallenge) {
 				t.Fatalf("err = %v, want ErrChallenge", err)
 			}
@@ -253,42 +282,26 @@ func TestSecurityResponseBodyLimits(t *testing.T) {
 	})
 
 	t.Run("FlareSolverr answer exceeding 16 MiB fails closed", func(t *testing.T) {
-		site := fakesite.New(t)
-		site.AddFilms(quietHarbor)
-		site.Challenge("/film/the-quiet-harbor/", true)
-
+		site := newChallengedSite(t)
 		chunk := bytes.Repeat([]byte("x"), 1<<20)
-		solverSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		client := newChallengedSolverClient(t, site, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("content-type", "application/json")
 			for range 17 {
 				if _, err := w.Write(chunk); err != nil {
 					return
 				}
 			}
-		}))
-		defer solverSrv.Close()
-
-		solver, err := letterboxd.NewFlareSolverr(solverSrv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL, FlareSolverr: solver})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = client.Film(ctx, "the-quiet-harbor")
+		})
+		_, err := client.Film(ctx, "the-quiet-harbor")
 		if !errors.Is(err, letterboxd.ErrChallenge) || !strings.Contains(err.Error(), "size limit") {
 			t.Fatalf("oversized solver JSON = %v, want ErrChallenge wrapping size limit", err)
 		}
 	})
 
 	t.Run("FlareSolverr decoded page exceeding 8 MiB fails closed", func(t *testing.T) {
-		site := fakesite.New(t)
-		site.AddFilms(quietHarbor)
-		site.Challenge("/film/the-quiet-harbor/", true)
-
+		site := newChallengedSite(t)
 		bigPage := string(fixture(t, "film_movie.html")) + strings.Repeat(" ", maxBody)
-		solverSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		client := newChallengedSolverClient(t, site, func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": "ok",
 				"solution": map[string]any{
@@ -297,18 +310,8 @@ func TestSecurityResponseBodyLimits(t *testing.T) {
 					"response": bigPage,
 				},
 			})
-		}))
-		defer solverSrv.Close()
-
-		solver, err := letterboxd.NewFlareSolverr(solverSrv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL, FlareSolverr: solver})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = client.Film(ctx, "the-quiet-harbor")
+		})
+		_, err := client.Film(ctx, "the-quiet-harbor")
 		if !errors.Is(err, letterboxd.ErrChallenge) || !strings.Contains(err.Error(), "size limit") {
 			t.Fatalf("oversized solver page = %v, want ErrChallenge wrapping size limit", err)
 		}
@@ -335,6 +338,19 @@ func TestSecurityParserHardening(t *testing.T) {
 		client := clientServing(t, map[string][]byte{"/samplemember/watchlist/": []byte(page)})
 		if _, err := client.ListPage(ctx, letterboxd.ListWatchlist, "/samplemember/watchlist/"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
 			t.Fatalf("self-closing griditem = %v, want ErrUnexpectedPage", err)
+		}
+	})
+
+	t.Run("self-closing diary row cannot consume subsequent posters or dates", func(t *testing.T) {
+		page := `<!DOCTYPE html><html><head><script>person = { username: "" };</script></head><body><table>` +
+			`<tr class="diary-entry-row" data-viewing-id="12345"/>` +
+			`<td><div data-component-class="LazyPoster" data-item-slug="promo" ` +
+			`data-postered-identifier='{"lid":"pP9","type":"film"}'></div>` +
+			`<a class="daydate" href="/samplemember/diary/films/for/2025/01/02/">2</a></td></tr>` +
+			`</table></body></html>`
+		client := clientServing(t, map[string][]byte{"/samplemember/diary/films/": []byte(page)})
+		if _, err := client.ListPage(ctx, letterboxd.ListDiary, "/samplemember/diary/films/"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
+			t.Fatalf("self-closing diary row = %v, want ErrUnexpectedPage", err)
 		}
 	})
 

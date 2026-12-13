@@ -24,7 +24,7 @@ func assertValidPoster(t *testing.T, p Poster) {
 	if !ValidLID(p.LID) {
 		t.Fatalf("invalid LID %q", p.LID)
 	}
-	if p.Slug == "" || p.Slug == "." || p.Slug == ".." || strings.ContainsAny(p.Slug, "/?#") {
+	if !validSlug(p.Slug) {
 		t.Fatalf("invalid slug %q", p.Slug)
 	}
 }
@@ -93,6 +93,7 @@ func FuzzParseDiaryPage(f *testing.F) {
 	)
 	f.Add([]byte{})
 	f.Add([]byte(`<script>person = { username: "" };</script><table><tr class="diary-entry-row" data-viewing-id="123"><tr><td>nested</td></tr></tr></table>`))
+	f.Add([]byte(`<script>person = { username: "" };</script><table><tr class="diary-entry-row" data-viewing-id="123"/><td><div data-component-class="LazyPoster" data-item-slug="promo" data-postered-identifier='{"lid":"pP9","type":"film"}'></div><a class="daydate" href="/samplemember/diary/films/for/2025/01/02/">2</a></td></tr></table>`))
 
 	f.Fuzz(func(t *testing.T, body []byte) {
 		page, err := parseDiaryPage(body)
@@ -133,7 +134,7 @@ func FuzzParseFilmPage(f *testing.F) {
 		if !ValidLID(film.LID) {
 			t.Fatalf("invalid film LID %q", film.LID)
 		}
-		if film.Slug == "" || film.Slug == "." || film.Slug == ".." {
+		if !validSlug(film.Slug) {
 			t.Fatalf("invalid film slug %q", film.Slug)
 		}
 		if film.TMDBID != "" {

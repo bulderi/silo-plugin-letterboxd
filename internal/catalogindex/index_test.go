@@ -232,7 +232,7 @@ func TestCommittedIndex(t *testing.T) {
 	if entry.RepoURL != "https://github.com/bulderi/silo-plugin-letterboxd" || entry.ChecksumsURL != base+"checksums.txt" {
 		t.Fatalf("repo_url %q, checksums_url %q", entry.RepoURL, entry.ChecksumsURL)
 	}
-	if entry.BundleURL != "" && entry.BundleURL != base+"plugin.sigstore.json" {
+	if entry.BundleURL != base+"plugin.sigstore.json" {
 		t.Fatalf("bundle_url %q, want %q", entry.BundleURL, base+"plugin.sigstore.json")
 	}
 	for _, p := range entry.Manifest.GetSupportedPlatforms() {

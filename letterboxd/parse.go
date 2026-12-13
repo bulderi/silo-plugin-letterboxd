@@ -402,14 +402,14 @@ func validSlug(s string) bool {
 }
 
 // imdbIDFromURL extracts an IMDb title ID (e.g. "tt5550001") from an http(s)
-// imdb.com link, rejecting lookalike hosts such as evilimdb.com.
+// imdb.com link, rejecting lookalike or malformed hosts such as evilimdb.com,
+// .imdb.com, or a..imdb.com.
 func imdbIDFromURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" {
 		return ""
 	}
-	host := strings.ToLower(u.Hostname())
-	if host != "imdb.com" && !strings.HasSuffix(host, ".imdb.com") {
+	if !isIMDbHost(strings.ToLower(u.Hostname())) {
 		return ""
 	}
 	m := imdbTitlePattern.FindStringSubmatch(u.Path)
@@ -417,6 +417,35 @@ func imdbIDFromURL(raw string) string {
 		return ""
 	}
 	return m[1]
+}
+
+func isIMDbHost(host string) bool {
+	if host == "imdb.com" {
+		return true
+	}
+	sub, ok := strings.CutSuffix(host, ".imdb.com")
+	if !ok || sub == "" {
+		return false
+	}
+	for label := range strings.SplitSeq(sub, ".") {
+		if !validDNSLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func validDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := range len(label) {
+		c := label[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // settingsUsername is the value of the settings page's username field, or ""

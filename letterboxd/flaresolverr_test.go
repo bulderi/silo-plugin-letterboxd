@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -118,24 +117,12 @@ func TestNewFlareSolverrValidation(t *testing.T) {
 
 func TestFlareSolverrResponseEdgeCases(t *testing.T) {
 	ctx := context.Background()
-	site := fakesite.New(t)
-	site.AddFilms(quietHarbor)
-	site.Challenge("/film/the-quiet-harbor/", true)
+	site := newChallengedSite(t)
 
 	var handler func(w http.ResponseWriter)
-	customSolver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, _ *http.Request) {
 		handler(w)
-	}))
-	defer customSolver.Close()
-
-	solver, err := letterboxd.NewFlareSolverr(customSolver.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL, FlareSolverr: solver})
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 
 	writeSolution := func(w http.ResponseWriter, finalURL string, status int, body string) {
 		_ = json.NewEncoder(w).Encode(map[string]any{

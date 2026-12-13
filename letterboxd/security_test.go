@@ -36,7 +36,7 @@ func clientWithSolver(t *testing.T, site *fakesite.Site, solverURL string) *lett
 	return client
 }
 
-func newChallengedSolverClient(t *testing.T, site *fakesite.Site, handler http.HandlerFunc) *letterboxd.Client {
+func clientWithSolverHandler(t *testing.T, site *fakesite.Site, handler http.HandlerFunc) *letterboxd.Client {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -67,7 +67,7 @@ func TestSecurityRedirectOriginConfinement(t *testing.T) {
 	t.Run("FlareSolverr solution URL rejects scheme change and userinfo", func(t *testing.T) {
 		site := newChallengedSite(t)
 		var finalURL string
-		client := newChallengedSolverClient(t, site, func(w http.ResponseWriter, _ *http.Request) {
+		client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": "ok",
 				"solution": map[string]any{
@@ -100,7 +100,7 @@ func TestSecurityRedirectOriginConfinement(t *testing.T) {
 		}))
 		defer other.Close()
 
-		client := newChallengedSolverClient(t, site, func(w http.ResponseWriter, r *http.Request) {
+		client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, other.URL+"/v1", http.StatusTemporaryRedirect)
 		})
 		if _, err := client.Film(ctx, "the-quiet-harbor"); !errors.Is(err, letterboxd.ErrChallenge) {
@@ -284,7 +284,7 @@ func TestSecurityResponseBodyLimits(t *testing.T) {
 	t.Run("FlareSolverr answer exceeding 16 MiB fails closed", func(t *testing.T) {
 		site := newChallengedSite(t)
 		chunk := bytes.Repeat([]byte("x"), 1<<20)
-		client := newChallengedSolverClient(t, site, func(w http.ResponseWriter, _ *http.Request) {
+		client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("content-type", "application/json")
 			for range 17 {
 				if _, err := w.Write(chunk); err != nil {
@@ -301,7 +301,7 @@ func TestSecurityResponseBodyLimits(t *testing.T) {
 	t.Run("FlareSolverr decoded page exceeding 8 MiB fails closed", func(t *testing.T) {
 		site := newChallengedSite(t)
 		bigPage := string(fixture(t, "film_movie.html")) + strings.Repeat(" ", maxBody)
-		client := newChallengedSolverClient(t, site, func(w http.ResponseWriter, _ *http.Request) {
+		client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": "ok",
 				"solution": map[string]any{
@@ -396,10 +396,14 @@ func TestSecurityParserHardening(t *testing.T) {
 		}
 	})
 
-	t.Run("IMDb ID ignores lookalike hosts", func(t *testing.T) {
+	t.Run("IMDb ID ignores lookalike and malformed hosts", func(t *testing.T) {
 		page := `<html><head><meta property="og:url" content="https://letterboxd.com/film/x-film/"></head>` +
 			`<body><input value="https://boxd.it/Q9z">` +
 			`<a href="https://evilimdb.com/title/tt9999999/">Fake</a>` +
+			`<a href="https://.imdb.com/title/tt8888888/">Leading dot</a>` +
+			`<a href="https://a..imdb.com/title/tt7777777/">Empty label</a>` +
+			`<a href="https://.a.imdb.com/title/tt6666666/">Leading subdomain dot</a>` +
+			`<a href="https://-a.imdb.com/title/tt5555555/">Leading hyphen</a>` +
 			`<a href="https://www.imdb.com/title/tt1234567/maindetails">Real</a></body></html>`
 		client := clientServing(t, map[string][]byte{"/film/x-film/": []byte(page)})
 		film, err := client.Film(ctx, "x-film")

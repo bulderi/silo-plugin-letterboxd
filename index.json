@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "bulderi.letterboxd",
-        "version": "0.5.4",
+        "version": "1.0.0",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -124,27 +124,28 @@
         }
       },
       "repo_url": "https://github.com/bulderi/silo-plugin-letterboxd",
-      "checksums_url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v0.5.4/checksums.txt",
+      "checksums_url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.0/checksums.txt",
+      "bundle_url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.0/plugin.sigstore.json",
       "binaries": {
         "darwin/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v0.5.4/plugin-darwin-arm64",
-          "checksum": "c5d16171f84cf6f192fc779556289426219b92136a940cc895631b52b6e1c962"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.0/plugin-darwin-arm64",
+          "checksum": "45cf87b418c566579e5ed687e3f3a520b8ae0a2aa57bab843db63e5f8c8eb351"
         },
         "freebsd/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v0.5.4/plugin-freebsd-amd64",
-          "checksum": "0380d891dd999eebb7e16c2c7b1c9ae5a8fb8c40feaacf389a1bc80338dd87d3"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.0/plugin-freebsd-amd64",
+          "checksum": "d5a83eaf191269581a7d5c2fa3da797a33ab690c96b7c7992592b6aecdb6c3b2"
         },
         "freebsd/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v0.5.4/plugin-freebsd-arm64",
-          "checksum": "ed48a5ae39e1f75bc9d358280e6246857dae3948294d143e28f33ae75e44c874"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.0/plugin-freebsd-arm64",
+          "checksum": "38e5e7d12aa69ca57222f3941559069017f17242a084e355c4f63e98bf62f1e2"
         },
         "linux/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v0.5.4/plugin-linux-amd64",
-          "checksum": "2c6989ee5b2dc82e7de4e3ae01f87aefe5b02247e74046e737d79e467c439a22"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.0/plugin-linux-amd64",
+          "checksum": "954bcab9db550a5a22986b12f8227c15ceb1bff190ccb4a9d10d5911bb10e50a"
         },
         "linux/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v0.5.4/plugin-linux-arm64",
-          "checksum": "8053f81a4ca8efb3150678ba3b9afa4198edaf48a0f7efe496e90c5c819ebd3d"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.0/plugin-linux-arm64",
+          "checksum": "126670d6d3da83a94511f14e4795348cc79dcc84c5ab9d3132278e80b577702c"
         }
       }
     }

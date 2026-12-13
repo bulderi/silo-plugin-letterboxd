@@ -37,7 +37,7 @@ const (
 
 	itemKeyPrefix = "letterboxd:"
 	attrUsername  = "username"
-	tokenType     = "letterboxd-session"
+	tokenType     = "letterboxd-session" //nolint:gosec // G101: WatchSyncToken type label, not a credential
 
 	// challengeBackoff is how long the host pauses a connection after
 	// Cloudflare shows a challenge.

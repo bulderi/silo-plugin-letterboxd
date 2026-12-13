@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -340,7 +341,7 @@ func (p *Provider) projectRemoteState(rd *listRead, film cachedFilm, poster lett
 		// rating conflicts while a rating changed only in Silo still exports.
 		state := filmState(film)
 		state.Rating = &pluginv1.WatchSyncRemoteRatingState{
-			Rating:  int32(poster.Rating),
+			Rating:  clampInt32(poster.Rating),
 			RatedAt: timestamppb.New(rd.readAt),
 		}
 		return state, true
@@ -353,7 +354,7 @@ func (p *Provider) projectRemoteState(rd *listRead, film cachedFilm, poster lett
 		}
 		state := filmState(film)
 		state.Watched = &pluginv1.WatchSyncRemoteWatchedState{
-			PlayCount:     int32(max(rd.diaryPlayCnts[poster.LID], 1)),
+			PlayCount:     clampInt32(max(rd.diaryPlayCnts[poster.LID], 1)),
 			LastWatchedAt: timestamppb.New(day),
 		}
 		return state, true
@@ -456,10 +457,20 @@ func filmState(film cachedFilm) *pluginv1.WatchSyncRemoteState {
 		Media: &pluginv1.WatchSyncMedia{
 			MediaType:   pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE,
 			Title:       film.Title,
-			Year:        int32(film.Year),
+			Year:        clampInt32(film.Year),
 			ExternalIds: ids,
 		},
 	}
+}
+
+func clampInt32(n int) int32 {
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if n < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(n)
 }
 
 // pageWarnings collects safe notes about list entries a ListRemoteState page

@@ -429,7 +429,7 @@ func (s *Site) serve(w http.ResponseWriter, r *http.Request) {
 // route answers a request that got past the challenge and rate-limit checks.
 // The caller holds s.mu.
 func (s *Site) route(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: csrfValue, Path: "/"})
+	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: csrfValue, Path: "/"}) //nolint:gosec // G124: test-only httptest server runs over plain HTTP
 	signedIn := s.signedIn(r)
 	path := r.URL.Path
 	watchlistRoot := "/" + s.username + "/watchlist/"
@@ -498,7 +498,7 @@ func (s *Site) newSession(w http.ResponseWriter) {
 	s.sessionN++
 	id := "session-" + strconv.Itoa(s.sessionN)
 	s.sessions[id] = true
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: id, Path: "/"})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: id, Path: "/"}) //nolint:gosec // G124: test-only httptest server runs over plain HTTP
 }
 
 func (s *Site) watchlistPage(w http.ResponseWriter, path, root string, signedIn bool) {
@@ -931,7 +931,7 @@ func (s *Site) patchWatchlist(w http.ResponseWriter, r *http.Request, lid string
 		if c, err := r.Cookie(rememberCookie); err == nil {
 			delete(s.remembered, c.Value)
 		}
-		http.SetCookie(w, &http.Cookie{Name: rememberCookie, Value: s.newRemember(), Path: "/"})
+		http.SetCookie(w, &http.Cookie{Name: rememberCookie, Value: s.newRemember(), Path: "/"}) //nolint:gosec // G124: test-only httptest server runs over plain HTTP
 	}
 	w.Header().Set("content-type", "application/json;charset=UTF-8")
 	_, _ = io.WriteString(w, `{}`)
@@ -1069,7 +1069,7 @@ func (s *Site) solve(w http.ResponseWriter, r *http.Request) {
 	target := req.URL
 	var rec *httptest.ResponseRecorder
 	for range 10 {
-		page, _ := http.NewRequest(http.MethodGet, target, nil)
+		page, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
 		s.requests = append(s.requests, "SOLVE GET "+page.URL.Path)
 		rec = httptest.NewRecorder()
 		s.route(rec, page)

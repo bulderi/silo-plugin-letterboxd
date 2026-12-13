@@ -656,7 +656,7 @@ func (c *Client) LogFilm(ctx context.Context, lid, filmSlug string, day time.Tim
 	}
 	entry, err := decodeLogEntry(raw)
 	if err != nil {
-		return LogEntry{}, nil
+		return LogEntry{}, nil //nolint:nilerr // site accepted the entry; returning an error would retry and duplicate it
 	}
 	return entry, nil
 }

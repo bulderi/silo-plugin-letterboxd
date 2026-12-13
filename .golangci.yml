@@ -1,0 +1,113 @@
+version: "2"
+
+run:
+  timeout: 5m
+  modules-download-mode: readonly
+
+linters:
+  default: none
+  enable:
+    - bidichk
+    - bodyclose
+    - durationcheck
+    - errcheck
+    - errorlint
+    - gocritic
+    - gomoddirectives
+    - gosec
+    - govet
+    - ineffassign
+    - nilerr
+    - noctx
+    - nolintlint
+    - staticcheck
+    - unconvert
+    - unused
+    - usetesting
+  settings:
+    errcheck:
+      check-type-assertions: true
+    errorlint:
+      errorf: true
+      asserts: true
+      comparison: true
+    gocritic:
+      disable-all: true
+      enabled-checks:
+        - argOrder
+        - badCall
+        - badCond
+        - badLock
+        - badRegexp
+        - badSorting
+        - badSyncOnceFunc
+        - caseOrder
+        - defaultCaseOrder
+        - deferInLoop
+        - dupArg
+        - dupBranchBody
+        - dupCase
+        - dupImport
+        - dupSubExpr
+        - dynamicFmtString
+        - elseif
+        - evalOrder
+        - exitAfterDefer
+        - externalErrorReassign
+        - flagDeref
+        - flagName
+        - indexAlloc
+        - newDeref
+        - nilValReturn
+        - offBy1
+        - preferFprint
+        - preferWriteByte
+        - rangeExprCopy
+        - redundantSprint
+        - regexpMust
+        - regexpPattern
+        - returnAfterHttpError
+        - sliceClear
+        - sloppyLen
+        - sloppyTypeAssert
+        - sortSlice
+        - switchTrue
+        - timeExprSimplify
+        - truncateCmp
+        - typeSwitchVar
+        - uncheckedInlineErr
+        - underef
+        - unnecessaryBlock
+        - unnecessaryDefer
+        - unslice
+        - valSwap
+        - wrapperFunc
+    gomoddirectives:
+      replace-local: false
+    gosec:
+      excludes:
+        - G104 # errcheck owns unchecked errors.
+    govet:
+      enable:
+        - deepequalerrors
+        - nilness
+        - reflectvaluecompare
+        - sortslice
+        - unusedwrite
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      - path: _test\.go$
+        linters:
+          - gosec
+          - noctx
+      - path: _test\.go$
+        text: "Error return value is not checked"
+        linters:
+          - errcheck
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

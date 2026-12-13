@@ -88,7 +88,8 @@ jobs:
     needs: guard
     permissions:
       contents: read
-    uses: ./.github/workflows/ci.yml
+    # actionlint 1.7.12 requires ./ syntax for local reusable workflows.
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
     with:
       skip-build-all: true
 
@@ -114,13 +115,24 @@ jobs:
           check-latest: true
           cache: false
 
-      - name: Build every platform
-        run: make build-all
+      - name: Build every platform and verify reproducibility
+        run: |
+          export LC_ALL=C
+          GOCACHE="$RUNNER_TEMP/gocache-pass1" make build-all
+          (cd dist && sha256sum plugin-* > "$RUNNER_TEMP/checksums-pass1.txt")
+          rm -rf "$RUNNER_TEMP/gocache-pass1"
+          make clean
+          GOCACHE="$RUNNER_TEMP/gocache-pass2" make build-all
+          (cd dist && sha256sum plugin-* > checksums.txt)
+          rm -rf "$RUNNER_TEMP/gocache-pass2"
+          if ! diff -u "$RUNNER_TEMP/checksums-pass1.txt" dist/checksums.txt; then
+            echo "::error::Release binaries are not reproducible across clean builds."
+            exit 1
+          fi
 
-      - name: Write checksums
+      - name: Export checksums
         id: checksums
         run: |
-          (cd dist && LC_ALL=C sha256sum plugin-* > checksums.txt)
           checksums_b64="$(base64 -w 0 dist/checksums.txt)"
           printf 'checksums=%s\n' "$checksums_b64" >> "$GITHUB_OUTPUT"
 

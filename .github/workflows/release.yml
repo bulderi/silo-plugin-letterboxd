@@ -15,14 +15,14 @@ concurrency:
 
 jobs:
   guard:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
       version: ${{ steps.check.outputs.version }}
       notes_b64: ${{ steps.check.outputs.notes_b64 }}
-      platforms: ${{ steps.check.outputs.platforms }}
+      expected_files: ${{ steps.check.outputs.expected_files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,11 +33,11 @@ jobs:
         id: check
         run: |
           tag="$GITHUB_REF_NAME"
-          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+          version="${tag#v}"
+          if [[ "$tag" != "v${version}" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Tag ${tag} is not a valid semver tag (expected vMAJOR.MINOR.PATCH)." >&2
             exit 1
           fi
-          version="${tag#v}"
 
           manifest_version="$(jq -r '.version' manifest.json)"
           if [ "$version" != "$manifest_version" ]; then
@@ -45,7 +45,8 @@ jobs:
             exit 1
           fi
 
-          if ! git rev-list --first-parent refs/remotes/origin/main | grep -Fx "$GITHUB_SHA" >/dev/null; then
+          git rev-list --first-parent refs/remotes/origin/main > "$RUNNER_TEMP/main-commits.txt"
+          if ! grep -Fxq "$GITHUB_SHA" "$RUNNER_TEMP/main-commits.txt"; then
             echo "Commit ${GITHUB_SHA} is not on the first-parent history of main." >&2
             exit 1
           fi
@@ -63,25 +64,27 @@ jobs:
             echo "manifest.json declares no supported platforms." >&2
             exit 1
           fi
+          raw_files=()
           for p in "${raw_platforms[@]}"; do
             if [[ ! "$p" =~ ^[a-z0-9]+/[a-z0-9]+$ ]]; then
               echo "Invalid platform entry in manifest.json: ${p}" >&2
               exit 1
             fi
+            raw_files+=("plugin-${p//\//-}")
           done
-          mapfile -t sorted_platforms < <(printf '%s\n' "${raw_platforms[@]}" | LC_ALL=C sort -u)
-          if [ "${#sorted_platforms[@]}" -ne "${#raw_platforms[@]}" ]; then
+          mapfile -t sorted_files < <(printf '%s\n' "${raw_files[@]}" | LC_ALL=C sort -u)
+          if [ "${#sorted_files[@]}" -ne "${#raw_files[@]}" ]; then
             echo "manifest.json declares duplicate platforms." >&2
             exit 1
           fi
 
           notes_b64="$(base64 -w 0 "$RUNNER_TEMP/notes.md")"
-          platforms="$(printf '%s\n' "${sorted_platforms[@]}" | paste -sd ' ' -)"
+          expected_files="$(printf '%s\n' "${sorted_files[@]}" | paste -sd ' ' -)"
 
           {
             printf 'version=%s\n' "$version"
             printf 'notes_b64=%s\n' "$notes_b64"
-            printf 'platforms=%s\n' "$platforms"
+            printf 'expected_files=%s\n' "$expected_files"
           } >> "$GITHUB_OUTPUT"
 
   checks:
@@ -95,12 +98,13 @@ jobs:
 
   build:
     needs: [guard, checks]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     env:
       GOWORK: off
+      GOTOOLCHAIN: local
       GOFLAGS: -mod=readonly
     outputs:
       checksums: ${{ steps.checksums.outputs.checksums }}
@@ -111,8 +115,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '>=1.27 <1.28'
-          check-latest: true
+          go-version-file: go.mod
           cache: false
 
       - name: Build every platform and verify reproducibility
@@ -145,7 +148,7 @@ jobs:
 
   attest:
     needs: [guard, build]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
@@ -157,24 +160,21 @@ jobs:
       - name: Validate checksums against manifest platforms
         env:
           CHECKSUMS_B64: ${{ needs.build.outputs.checksums }}
-          PLATFORMS: ${{ needs.guard.outputs.platforms }}
+          EXPECTED_FILES: ${{ needs.guard.outputs.expected_files }}
         run: |
           printf '%s' "$CHECKSUMS_B64" | base64 -d > "$RUNNER_TEMP/checksums.txt"
 
-          read -ra expected_platforms <<< "$PLATFORMS"
-          if [ "${#expected_platforms[@]}" -eq 0 ]; then
-            echo "Expected platforms list is empty." >&2
+          read -ra expected_files <<< "$EXPECTED_FILES"
+          if [ "${#expected_files[@]}" -eq 0 ]; then
+            echo "Expected files list is empty." >&2
             exit 1
           fi
-          expected_files=()
-          for p in "${expected_platforms[@]}"; do
-            if [[ ! "$p" =~ ^[a-z0-9]+/[a-z0-9]+$ ]]; then
-              echo "Invalid platform: ${p}" >&2
+          for f in "${expected_files[@]}"; do
+            if [[ ! "$f" =~ ^plugin-[a-z0-9]+-[a-z0-9]+$ ]]; then
+              echo "Invalid expected file: ${f}" >&2
               exit 1
             fi
-            expected_files+=("plugin-${p//\//-}")
           done
-          mapfile -t expected_sorted < <(printf '%s\n' "${expected_files[@]}" | LC_ALL=C sort -u)
 
           checksum_re='^[0-9a-f]{64}  (plugin-[a-z0-9]+-[a-z0-9]+)$'
           actual_files=()
@@ -188,8 +188,8 @@ jobs:
           mapfile -t actual_sorted < <(printf '%s\n' "${actual_files[@]}" | LC_ALL=C sort -u)
 
           if [ "${#actual_files[@]}" -ne "${#actual_sorted[@]}" ] || \
-             [ "${#actual_sorted[@]}" -ne "${#expected_sorted[@]}" ] || \
-             [ "$(printf '%s\n' "${actual_sorted[@]}")" != "$(printf '%s\n' "${expected_sorted[@]}")" ]; then
+             [ "${#actual_sorted[@]}" -ne "${#expected_files[@]}" ] || \
+             [ "$(printf '%s\n' "${actual_sorted[@]}")" != "$(printf '%s\n' "${expected_files[@]}")" ]; then
             echo "checksums.txt files do not match expected platforms." >&2
             exit 1
           fi
@@ -218,12 +218,13 @@ jobs:
 
   release:
     needs: [guard, build, attest]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     env:
       GOWORK: off
+      GOTOOLCHAIN: local
       GOFLAGS: -mod=readonly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -232,8 +233,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '>=1.27 <1.28'
-          check-latest: true
+          go-version-file: go.mod
           cache: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -245,20 +245,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          PLATFORMS: ${{ needs.guard.outputs.platforms }}
+          EXPECTED_FILES: ${{ needs.guard.outputs.expected_files }}
           CHECKSUMS_B64: ${{ needs.build.outputs.checksums }}
           BUNDLE_B64: ${{ needs.attest.outputs.bundle }}
         run: |
-          read -ra expected_platforms <<< "$PLATFORMS"
-          expected_files=()
-          for p in "${expected_platforms[@]}"; do
-            expected_files+=("plugin-${p//\//-}")
-          done
-          mapfile -t expected_sorted < <(printf '%s\n' "${expected_files[@]}" | LC_ALL=C sort)
+          read -ra expected_files <<< "$EXPECTED_FILES"
+          if [ "${#expected_files[@]}" -eq 0 ]; then
+            echo "Expected files list is empty." >&2
+            exit 1
+          fi
           mapfile -t actual_sorted < <(find dist -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
 
-          if [ "${#actual_sorted[@]}" -ne "${#expected_sorted[@]}" ] || \
-             [ "$(printf '%s\n' "${actual_sorted[@]}")" != "$(printf '%s\n' "${expected_sorted[@]}")" ]; then
+          if [ "${#actual_sorted[@]}" -ne "${#expected_files[@]}" ] || \
+             [ "$(printf '%s\n' "${actual_sorted[@]}")" != "$(printf '%s\n' "${expected_files[@]}")" ]; then
             echo "Downloaded artifact file list does not match expected platforms." >&2
             exit 1
           fi
@@ -302,7 +301,7 @@ jobs:
 
   install-index:
     needs: [guard, release]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write

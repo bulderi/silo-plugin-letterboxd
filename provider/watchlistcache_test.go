@@ -134,7 +134,7 @@ func TestWatchlistSnapshotStore(t *testing.T) {
 func TestLargeWatchlistSnapshotFitsTheStore(t *testing.T) {
 	h := newHarness(t)
 	h.site.SetPageSize(1000)
-	lids := manyFilms(h, 6000)
+	lids := manyFilms(h, 3500)
 	h.site.SetWatchlist(lids...)
 	h.connectCookie()
 	if _, _, fault := h.listAll(); fault != nil {

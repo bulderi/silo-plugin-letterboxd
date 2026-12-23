@@ -89,6 +89,30 @@ func TestFilmCacheShardsStayWithinHostLimits(t *testing.T) {
 	}
 }
 
+// Films whose write failed are written by the next flush.
+func TestFilmCacheRetriesFailedWrites(t *testing.T) {
+	store := &limitMemStore{values: map[string][]byte{}, failWrites: true}
+	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
+	catalog := newFilmCatalog(store, func() time.Time { return now }, nil)
+	if err := catalog.loadStore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 200 {
+		catalog.put(cachedFilm{LID: fmt.Sprintf("L%d", i), Slug: "s", CheckedAt: now.Unix()})
+	}
+	if err := catalog.flushStore(t.Context()); err == nil {
+		t.Fatal("a failed write was not reported")
+	}
+	store.failWrites = false
+	if err := catalog.flushStore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := newFilmCatalog(store, func() time.Time { return now }, nil)
+	if err := reloaded.loadStore(t.Context()); err != nil || len(reloaded.byLID) != 200 {
+		t.Fatalf("%d films saved, err %v; want 200", len(reloaded.byLID), err)
+	}
+}
+
 // Concurrent puts during lock-free flushes never race or drop dirty updates,
 // including same-second updates to an entry being trimmed from an oversized shard.
 func TestFilmCacheConcurrentPutAndTrimFlush(t *testing.T) {
@@ -263,7 +287,7 @@ func TestAccountStoreConcurrency(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
 	store := &limitMemStore{values: map[string][]byte{}}
-	accounts := newAccountStore(store, func() time.Time { return now })
+	accounts := &accountStore{store: store, now: func() time.Time { return now }}
 
 	var wg sync.WaitGroup
 	for g := range 4 {

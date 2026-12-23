@@ -69,9 +69,10 @@ type Site struct {
 	mu             sync.Mutex
 	username       string
 	films          map[string]Film // by slug
-	watchlist      []string        // LIDs, newest first
-	ratings        map[string]int  // by LID, 1 to 10
-	ratingOrder    []string        // LIDs in the ratings page's order
+	filmsByLID     map[string]Film
+	watchlist      []string       // LIDs, newest first
+	ratings        map[string]int // by LID, 1 to 10
+	ratingOrder    []string       // LIDs in the ratings page's order
 	ratedReported  *int
 	watched        map[string]bool // LIDs the member has marked watched
 	diary          []DiaryEntry    // newest date first
@@ -106,6 +107,7 @@ func New(t testing.TB) *Site {
 		t:          t,
 		username:   "samplemember",
 		films:      map[string]Film{},
+		filmsByLID: map[string]Film{},
 		pageSize:   28,
 		sessions:   map[string]bool{},
 		remembered: map[string]bool{},
@@ -140,6 +142,7 @@ func (s *Site) AddFilms(films ...Film) {
 			f.UID = "film:" + f.LID
 		}
 		s.films[f.Slug] = f
+		s.filmsByLID[f.LID] = f
 	}
 }
 
@@ -1000,12 +1003,8 @@ func without(lids []string, lid string) []string {
 }
 
 func (s *Site) filmByLID(lid string) (Film, bool) {
-	for _, f := range s.films {
-		if f.LID == lid {
-			return f, true
-		}
-	}
-	return Film{}, false
+	f, ok := s.filmsByLID[lid]
+	return f, ok
 }
 
 // writePage wraps a body in the site's page template. Like the real site, the

@@ -150,7 +150,7 @@ func New(opts Options) *Provider {
 		logger:     logger,
 		films:      newFilmCatalog(opts.Store, now, logger),
 		watchlists: watchlistCache{store: opts.Store, now: now},
-		accounts:   newAccountStore(opts.Store, now),
+		accounts:   &accountStore{store: opts.Store, now: now},
 		reads:      map[string]*listRead{},
 		idle:       map[string]*session{},
 	}

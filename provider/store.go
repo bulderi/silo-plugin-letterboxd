@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -178,17 +179,13 @@ type filmCatalog struct {
 	loadMu  sync.Mutex
 	flushMu sync.Mutex
 
-	mu       sync.Mutex
-	loaded   bool
-	byLID    map[string]cachedFilm
-	dirty    map[int]bool
-	shardGen [cacheShards]uint64
+	mu     sync.Mutex
+	loaded bool
+	byLID  map[string]cachedFilm
+	dirty  map[int]bool // shards changed since they were last written
 }
 
 func newFilmCatalog(store StateStore, now func() time.Time, logger hclog.Logger) *filmCatalog {
-	if logger == nil {
-		logger = hclog.NewNullLogger()
-	}
 	return &filmCatalog{
 		store:  store,
 		now:    now,
@@ -332,23 +329,15 @@ func shardOf(lid string) int {
 }
 
 func (c *filmCatalog) loadStore(ctx context.Context) error {
-	c.mu.Lock()
-	if c.loaded || c.store == nil {
-		c.loaded = true
-		c.mu.Unlock()
-		return nil
-	}
-	c.mu.Unlock()
-
 	c.loadMu.Lock()
 	defer c.loadMu.Unlock()
-
 	c.mu.Lock()
-	if c.loaded {
-		c.mu.Unlock()
+	c.loaded = c.loaded || c.store == nil
+	loaded := c.loaded
+	c.mu.Unlock()
+	if loaded {
 		return nil
 	}
-	c.mu.Unlock()
 
 	// Read all 64 shards without holding c.mu so concurrent lookups never stall.
 	var fetched []cachedFilm
@@ -415,60 +404,51 @@ func (c *filmCatalog) put(film cachedFilm) {
 	if !letterboxd.ValidLID(film.LID) {
 		return
 	}
-	shard := shardOf(film.LID)
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.byLID[film.LID] = film
-	c.dirty[shard] = true
-	c.shardGen[shard]++
-	c.mu.Unlock()
+	c.dirty[shardOf(film.LID)] = true
 }
 
 func (c *filmCatalog) flushStore(ctx context.Context) error {
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
 
-	// Snapshot dirty shards and group their films in one O(N) pass under mu.
 	c.mu.Lock()
 	if c.store == nil {
 		clear(c.dirty)
-		c.mu.Unlock()
-		return nil
 	}
 	if !c.loaded || len(c.dirty) == 0 {
 		c.mu.Unlock()
 		return nil
 	}
-	shards := make([]int, 0, len(c.dirty))
-	gens := make(map[int]uint64, len(c.dirty))
 	grouped := make(map[int][]cachedFilm, len(c.dirty))
-	for shard := range c.dirty {
-		shards = append(shards, shard)
-		gens[shard] = c.shardGen[shard]
-	}
-	sort.Ints(shards)
 	for lid, film := range c.byLID {
 		if shard := shardOf(lid); c.dirty[shard] {
 			grouped[shard] = append(grouped[shard], film)
 		}
 	}
+	// A film added while its shard is being written marks the shard again.
+	clear(c.dirty)
 	c.mu.Unlock()
 
-	for _, shard := range shards {
-		raw, dropped, err := encodeShard(grouped[shard])
-		if err != nil {
-			return err
-		}
-		if err := c.store.Write(ctx, fmt.Sprintf(cacheShardKeyFmt, shard), raw); err != nil {
-			return fmt.Errorf("write film cache: %w", err)
+	for shard, films := range grouped {
+		raw, dropped, err := encodeShard(films)
+		if err == nil {
+			err = c.store.Write(ctx, fmt.Sprintf(cacheShardKeyFmt, shard), raw)
 		}
 		c.mu.Lock()
+		if err != nil {
+			for unsure := range grouped {
+				c.dirty[unsure] = true // writing a shard again is harmless
+			}
+			c.mu.Unlock()
+			return fmt.Errorf("write film cache: %w", err)
+		}
 		for _, film := range dropped {
-			if cur, ok := c.byLID[film.LID]; ok && cur == film {
+			if c.byLID[film.LID] == film {
 				delete(c.byLID, film.LID)
 			}
-		}
-		if c.shardGen[shard] == gens[shard] {
-			delete(c.dirty, shard)
 		}
 		c.mu.Unlock()
 	}
@@ -609,82 +589,48 @@ type loggedEntry struct {
 }
 
 // accountStore persists per-account diary start timestamps and recent logged
-// entries under accountsKey. Reads after warm-up take only an RLock; store I/O
-// is serialized under ioMu so concurrent updates never clobber each other.
+// entries under accountsKey. mu is held during store calls, so concurrent
+// updates never lose each other's changes.
 type accountStore struct {
 	store StateStore
 	now   func() time.Time
 
-	ioMu     sync.Mutex
-	mu       sync.RWMutex
-	loaded   bool
-	accounts map[string]accountState
+	mu       sync.Mutex
+	accounts map[string]accountState // nil until loaded
 }
 
-func newAccountStore(store StateStore, now func() time.Time) *accountStore {
-	return &accountStore{store: store, now: now, accounts: map[string]accountState{}}
-}
-
-func (s *accountStore) ensureLoaded(ctx context.Context) error {
-	s.mu.RLock()
-	if s.loaded || s.store == nil {
-		s.mu.RUnlock()
+func (s *accountStore) loadLocked(ctx context.Context) error {
+	if s.accounts != nil {
 		return nil
 	}
-	s.mu.RUnlock()
-
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
-	return s.loadWithIOLock(ctx)
-}
-
-func (s *accountStore) loadWithIOLock(ctx context.Context) error {
-	s.mu.RLock()
-	if s.loaded || s.store == nil {
-		s.mu.RUnlock()
-		return nil
-	}
-	s.mu.RUnlock()
-
-	loaded, found, err := readJSON[map[string]accountState](ctx, s.store, accountsKey)
+	accounts, _, err := readJSON[map[string]accountState](ctx, s.store, accountsKey)
 	if err != nil {
 		return fmt.Errorf("read account state: %w", err)
 	}
-	s.mu.Lock()
-	if found && loaded != nil {
-		s.accounts = loaded
+	if accounts == nil {
+		accounts = map[string]accountState{}
 	}
-	s.loaded = true
-	s.mu.Unlock()
+	s.accounts = accounts
 	return nil
 }
 
 func (s *accountStore) get(ctx context.Context, username string) (accountState, error) {
-	if err := s.ensureLoaded(ctx); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.loadLocked(ctx); err != nil {
 		return accountState{}, err
 	}
-	key := strings.ToLower(username)
-	s.mu.RLock()
-	state := s.accounts[key]
-	s.mu.RUnlock()
-	return state, nil
+	return s.accounts[strings.ToLower(username)], nil
 }
 
 func (s *accountStore) update(ctx context.Context, username string, change func(*accountState)) (accountState, error) {
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
-	if err := s.loadWithIOLock(ctx); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.loadLocked(ctx); err != nil {
 		return accountState{}, err
 	}
 	key := strings.ToLower(username)
-	s.mu.RLock()
-	next := make(map[string]accountState, len(s.accounts)+1)
-	for account, st := range s.accounts {
-		next[account] = st
-	}
-	s.mu.RUnlock()
-
-	state := next[key]
+	state := s.accounts[key]
 	state.Entries = slices.Clone(state.Entries)
 	change(&state)
 	cutoff := s.now().Add(-diaryEntryWindow).Unix()
@@ -692,13 +638,12 @@ func (s *accountStore) update(ctx context.Context, username string, change func(
 	if n := len(state.Entries); n > maxLoggedEntries {
 		state.Entries = state.Entries[n-maxLoggedEntries:]
 	}
+	next := maps.Clone(s.accounts)
 	next[key] = state
 	if err := writeJSON(ctx, s.store, accountsKey, next); err != nil {
 		return accountState{}, fmt.Errorf("write account state: %w", err)
 	}
-	s.mu.Lock()
 	s.accounts = next
-	s.mu.Unlock()
 	return state, nil
 }
 

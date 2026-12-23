@@ -73,8 +73,9 @@ var (
 	// a ratings page's heading. The heading names a guest's view of the
 	// member, so it reads the same for the member signed in.
 	ratedCountPattern = regexp.MustCompile(`\bwatched\s+([\d,]+)\s+films?\b`)
-	quotedValue       = regexp.MustCompile(`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`)
-	tokenLikeWord     = regexp.MustCompile(`\b[A-Za-z0-9_\-]{24,}\b`)
+	// quotedValue also takes a string that redactPersonBlock's limit cut off.
+	quotedValue   = regexp.MustCompile(`"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)`)
+	tokenLikeWord = regexp.MustCompile(`\b[A-Za-z0-9_\-]{24,}\b`)
 )
 
 // ErrUnexpectedPage means a page did not have the structure the parser

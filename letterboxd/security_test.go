@@ -705,6 +705,18 @@ func TestSecurityParserHardening(t *testing.T) {
 		}
 	})
 
+	t.Run("DebugPage redacts a string its size limit cuts off", func(t *testing.T) {
+		page := `<script>person = { username: "", pad: [` + strings.Repeat("0,", 1465) + `], csrf: "short-secret` + strings.Repeat(" ", 200) + `" };</script>`
+		client := clientServing(t, map[string][]byte{"/": []byte(page)})
+		info, err := client.DebugPage(ctx, "/", "samplemember")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(info.PersonBlock, "csrf:") || strings.Contains(info.PersonBlock, "short-secret") {
+			t.Errorf("want csrf shown without its value: …%s", info.PersonBlock[len(info.PersonBlock)-60:])
+		}
+	})
+
 	t.Run("IMDb ID ignores lookalike and malformed hosts", func(t *testing.T) {
 		page := `<html><head><meta property="og:url" content="https://letterboxd.com/film/x-film/"></head>` +
 			`<body><input value="https://boxd.it/Q9z">` +

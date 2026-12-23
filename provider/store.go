@@ -1,11 +1,14 @@
 package provider
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"slices"
 	"sort"
 	"strings"
@@ -18,9 +21,11 @@ import (
 )
 
 const (
+	// maxStateBytes leaves headroom under the host's 256 KiB value limit.
+	maxStateBytes = 240 << 10
+
 	// Film catalog shard constants (preserve 64-shard films/%02x layout).
 	cacheShards        = 64
-	maxShardBytes      = 240 << 10 // headroom under the host's 256 KiB value limit
 	positiveTTL        = 180 * 24 * time.Hour
 	negativeTTL        = 30 * 24 * time.Hour
 	cacheShardKeyFmt   = "films/%02x"
@@ -56,12 +61,17 @@ func readJSON[T any](ctx context.Context, store StateStore, key string) (T, bool
 		return zero, false, err
 	}
 	var value T
-	if err := json.Unmarshal(raw, &value); err != nil {
+	if raw, err = gunzipState(raw); err == nil {
+		err = json.Unmarshal(raw, &value)
+	}
+	if err != nil {
 		return zero, false, fmt.Errorf("%w %s: %w", errDecodeJSON, key, err)
 	}
 	return value, true, nil
 }
 
+// writeJSON stores value as JSON, gzipped only when the host would refuse it
+// for its size.
 func writeJSON(ctx context.Context, store StateStore, key string, value any) error {
 	if store == nil {
 		return nil
@@ -70,7 +80,29 @@ func writeJSON(ctx context.Context, store StateStore, key string, value any) err
 	if err != nil {
 		return err
 	}
+	if len(raw) > maxStateBytes {
+		var packed bytes.Buffer
+		zw := gzip.NewWriter(&packed)
+		if _, err := zw.Write(raw); err != nil {
+			return err
+		}
+		if err := zw.Close(); err != nil {
+			return err
+		}
+		raw = packed.Bytes()
+	}
 	return store.Write(ctx, key, raw)
+}
+
+func gunzipState(raw []byte) ([]byte, error) {
+	if !bytes.HasPrefix(raw, []byte{0x1f, 0x8b}) {
+		return raw, nil
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(zr)
 }
 
 // --- Film catalog ---
@@ -469,7 +501,7 @@ func encodeShard(films []cachedFilm) ([]byte, []cachedFilm, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(raw) <= maxShardBytes || len(films) == 0 {
+		if len(raw) <= maxStateBytes || len(films) == 0 {
 			return raw, dropped, nil
 		}
 		keep := len(films) * 9 / 10

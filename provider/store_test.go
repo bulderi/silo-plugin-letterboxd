@@ -97,7 +97,7 @@ func TestFilmCacheConcurrentPutAndTrimFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fill one shard past maxShardBytes so flushing trims the oldest film.
+	// Fill one shard past maxStateBytes so flushing trims the oldest film.
 	targetShard := shardOf("OLD0")
 	oldest := cachedFilm{
 		LID: "OLD0", Slug: "oldest", Title: strings.Repeat("A", 300),

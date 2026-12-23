@@ -83,3 +83,25 @@ func TestWatchlistSnapshotStore(t *testing.T) {
 		}
 	}
 }
+
+// A watchlist too large for one instance-state value is stored compressed, so
+// the next process still reads one page instead of the whole list every hour.
+func TestLargeWatchlistSnapshotFitsTheStore(t *testing.T) {
+	h := newHarness(t)
+	h.site.SetPageSize(1000)
+	lids := manyFilms(h, 6000)
+	h.site.SetWatchlist(lids...)
+	h.connectCookie()
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
+	}
+	h.restart(h.store.values)
+	before := h.watchlistPagesRead()
+	items, _, fault := h.listAll()
+	if fault != nil || len(items) != len(lids) {
+		t.Fatalf("%d items, fault %v", len(items), fault)
+	}
+	if n := h.watchlistPagesRead() - before; n != 1 {
+		t.Fatalf("read %d pages, want 1", n)
+	}
+}

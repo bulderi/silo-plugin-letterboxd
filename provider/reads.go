@@ -22,6 +22,10 @@ const (
 	// maxWarningBytes keeps each note under the host's 300-byte limit per page
 	// warning, so the host never cuts one off mid-title.
 	maxWarningBytes = 280
+	// maxRefreshes is how many film lookups one list read makes before it uses
+	// expired ones as they are. The films of a first sync all expire at once, and
+	// looking them all up again would take as long as that sync did.
+	maxRefreshes = 20
 
 	// Cursor constants for ratings and diary incremental reads. Silo saves the
 	// cursor only after taking every item of a read and treats it as a hint: a
@@ -68,8 +72,9 @@ type listRead struct {
 	diaryPlayCnts map[string]int
 
 	// Film resolution state once pagesDone is true.
-	offset int
-	readAt time.Time
+	offset  int
+	lookups int
+	readAt  time.Time
 }
 
 func (r *listRead) completeSnapshot() bool {
@@ -130,7 +135,8 @@ func (p *Provider) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncL
 	for rd.pagesDone && rd.offset < len(rd.Films) {
 		poster := rd.Films[rd.offset]
 		// Only network work spends the page budget.
-		film, fetched, stale, err := p.films.resolvePoster(ctx, sess.client, poster, !worked || p.now().Before(deadline))
+		film, fetched, stale, err := p.films.resolvePoster(ctx, sess.client, poster,
+			!worked || p.now().Before(deadline), rd.lookups >= maxRefreshes)
 		if errors.Is(err, errBudgetExceeded) {
 			break
 		}
@@ -148,6 +154,7 @@ func (p *Provider) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncL
 		}
 		if fetched {
 			worked = true
+			rd.lookups++
 		}
 		if stale {
 			warnings.stale = append(warnings.stale, poster.Name)

@@ -215,17 +215,19 @@ func (c *filmCatalog) flush(ctx context.Context) {
 }
 
 // resolvePoster returns external IDs and classification for a listed poster.
-// Fresh cache hits return fetched=false; misses return errBudgetExceeded when
-// allowNetwork is false, or fetch the film page and fall back to a stale entry
-// (stale=true) if the page now answers 404.
+// Cache hits, which include expired entries when acceptExpired is set, return
+// fetched=false; misses return errBudgetExceeded when allowNetwork is false, or
+// fetch the film page and fall back to a stale entry (stale=true) if the page
+// now answers 404.
 func (c *filmCatalog) resolvePoster(
 	ctx context.Context,
 	client *letterboxd.Client,
 	poster letterboxd.Poster,
-	allowNetwork bool,
+	allowNetwork, acceptExpired bool,
 ) (film cachedFilm, fetched, stale bool, err error) {
 	c.ensureLoaded(ctx)
-	if cached, ok := c.byLIDFresh(poster.LID); ok {
+	cached, known := c.byLIDAny(poster.LID)
+	if known && (acceptExpired || cached.fresh(c.now())) {
 		return cached, false, false, nil
 	}
 	if !allowNetwork {
@@ -233,8 +235,8 @@ func (c *filmCatalog) resolvePoster(
 	}
 	page, err := client.Film(ctx, poster.Slug)
 	if errors.Is(err, letterboxd.ErrNotFound) {
-		if old, ok := c.byLIDAny(poster.LID); ok {
-			return old, true, true, nil
+		if known {
+			return cached, true, true, nil
 		}
 		return cachedFilm{}, false, false, fmt.Errorf("film %s: %w", poster.Slug, errFilmPageMissing)
 	}
@@ -386,16 +388,6 @@ func (c *filmCatalog) byLIDAny(lid string) (cachedFilm, bool) {
 	defer c.mu.Unlock()
 	film, ok := c.byLID[lid]
 	return film, ok
-}
-
-func (c *filmCatalog) byLIDFresh(lid string) (cachedFilm, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	film, ok := c.byLID[lid]
-	if !ok || !film.fresh(c.now()) {
-		return cachedFilm{}, false
-	}
-	return film, true
 }
 
 // byExternal finds a fresh cached film by TMDB movie ID or IMDb ID by scanning

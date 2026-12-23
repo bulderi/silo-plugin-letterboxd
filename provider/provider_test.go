@@ -1170,6 +1170,32 @@ func TestListWatchlistUsesStaleCacheWhenFilmPageGone(t *testing.T) {
 	}
 }
 
+// The lookups of a first sync expire together. They are made again a few per
+// read, with the saved IDs meanwhile, instead of all at once.
+func TestExpiredLookupsAreSpreadOut(t *testing.T) {
+	clock := newManualClock(time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC))
+	h := newHarness(t, func(o *provider.Options) { o.Now = clock.Now })
+	h.site.SetPageSize(100)
+	h.site.SetWatchlist(manyFilms(h, 50)...)
+	h.connectCookie()
+	read := func(want int) {
+		t.Helper()
+		before := h.site.CountRequests("GET /film/")
+		items, _, fault := h.listAll()
+		if fault != nil || len(items) != 50 {
+			t.Fatalf("%d items, fault %v", len(items), fault)
+		}
+		if got := h.site.CountRequests("GET /film/") - before; got != want {
+			t.Fatalf("looked up %d films, want %d", got, want)
+		}
+	}
+	read(50)
+	clock.Add(181 * 24 * time.Hour)
+	for _, want := range []int{20, 20, 10, 0} {
+		read(want)
+	}
+}
+
 // failingStore fails reads until healed, like a host that has not bound the
 // runtime broker yet.
 type failingStore struct {

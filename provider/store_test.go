@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -168,82 +170,91 @@ func TestFilmCacheConcurrentPutAndTrimFlush(t *testing.T) {
 	}
 }
 
-// A cold watchlistCache.get racing with save must never overwrite a newer
-// snapshot or resurrect one deleted after a failed write.
-func TestWatchlistCacheGetSaveConcurrency(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
-	store := &limitMemStore{values: map[string][]byte{}}
-
-	oldFilms := []letterboxd.Poster{{LID: "aA1", Slug: "a"}, {LID: "bB2", Slug: "b"}}
-	newFilms := []letterboxd.Poster{{LID: "cC3", Slug: "c"}, {LID: "dD4", Slug: "d"}}
-
-	// Seed persisted state with oldFilms via one instance.
-	seed := newWatchlistCache(store, func() time.Time { return now })
-	if err := seed.save(ctx, "alice", oldFilms, 1, 2); err != nil {
-		t.Fatal(err)
+func posters(lids string) []letterboxd.Poster {
+	var out []letterboxd.Poster
+	for _, lid := range strings.Fields(lids) {
+		out = append(out, letterboxd.Poster{LID: lid, Slug: "slug-" + lid})
 	}
+	return out
+}
 
-	// On a fresh instance, pause cold get right after store.Read while save writes newFilms.
-	cache := newWatchlistCache(store, func() time.Time { return now })
-	readStarted := make(chan struct{})
-	releaseRead := make(chan struct{})
-	var readOnce sync.Once
-	store.onRead = func(string) {
-		readOnce.Do(func() {
-			close(readStarted)
-			<-releaseRead
+// extend must either return the site's exact list or refuse: Silo removes
+// every film a complete read leaves out.
+func TestWatchlistSnapshotExtend(t *testing.T) {
+	var snap watchlistSnapshot
+	for _, p := range posters("a b c d e f g h") {
+		snap.Films = append(snap.Films, cachedPoster{LID: p.LID, Slug: p.Slug})
+	}
+	for _, tc := range []struct {
+		name, pages string
+		total       int
+		want        string // "" when the pages prove nothing
+		changed     bool
+	}{
+		{"unchanged", "a b c d", 8, "a b c d e f g h", false},
+		{"added on top", "x a b c", 9, "x a b c d e f g h", true},
+		{"removed from the pages", "a c d e", 7, "a c d e f g h", true},
+		{"added and removed in the pages", "x a c d", 8, "x a c d e f g h", true},
+		{"removed further down", "a b c d", 7, "", false},
+		{"found on a later page", "a b c d e g", 7, "a b c d e g h", true},
+		{"added on top and removed further down", "x a b c", 8, "", false},
+		{"added again from further down", "g a b c", 8, "", false},
+		{"new film below a known one", "a x b c", 9, "", false},
+		{"mostly new films", "x y z a", 11, "", false},
+		{"only new films", "w x y z", 12, "", false},
+		{"no count", "a b c d", -1, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			films, changed, ok := snap.extend(posters(tc.pages), tc.total)
+			if ok != (tc.want != "") || changed != tc.changed || !slices.Equal(films, posters(tc.want)) {
+				t.Fatalf("extend = %v, changed %v, ok %v; want %q, changed %v", films, changed, ok, tc.want, tc.changed)
+			}
 		})
 	}
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, _ = cache.get(ctx, "alice")
-	}()
-	<-readStarted
-	if err := cache.save(ctx, "alice", newFilms, 1, 2); err != nil {
-		t.Fatal(err)
+	if _, _, ok := (watchlistSnapshot{}).extend(posters("a b"), 2); ok {
+		t.Fatal("an empty snapshot completed a read")
 	}
-	close(releaseRead)
-	wg.Wait()
+}
 
-	snap, ok := cache.get(ctx, "alice")
-	if !ok || len(snap.Films) != 2 || snap.Films[0].LID != "cC3" {
-		t.Fatalf("cold get overwrote newer save: %+v (ok=%v)", snap, ok)
+// Whatever members do between two reads, extend never returns a wrong list.
+func TestWatchlistSnapshotExtendRandomEdits(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	accepted := 0
+	for range 20000 {
+		size := 5 + rng.IntN(30)
+		var site []string
+		for i := range size {
+			site = append(site, fmt.Sprintf("s%d", i))
+		}
+		var snap watchlistSnapshot
+		for _, p := range posters(strings.Join(site, " ")) {
+			snap.Films = append(snap.Films, cachedPoster{LID: p.LID, Slug: p.Slug})
+		}
+		for edit := range rng.IntN(6) {
+			switch i := rng.IntN(len(site)); rng.IntN(3) {
+			case 0:
+				site = append([]string{fmt.Sprintf("n%d", edit)}, site...)
+			case 1:
+				site = slices.Delete(site, i, i+1)
+			default: // removed and added again
+				lid := site[i]
+				site = append([]string{lid}, slices.Delete(site, i, i+1)...)
+			}
+			if len(site) == 0 {
+				break
+			}
+		}
+		read := min(len(site), 4*(1+rng.IntN(4)))
+		want := posters(strings.Join(site, " "))
+		if films, _, ok := snap.extend(want[:read], len(site)); ok {
+			accepted++
+			if !slices.Equal(films, want) {
+				t.Fatalf("read %d films of %v, got %v", read, site, films)
+			}
+		}
 	}
-
-	// Same race when save fails: cold get must not resurrect a deleted snapshot.
-	cache2 := newWatchlistCache(store, func() time.Time { return now })
-	readStarted2 := make(chan struct{})
-	releaseRead2 := make(chan struct{})
-	var readOnce2 sync.Once
-	store.onRead = func(string) {
-		readOnce2.Do(func() {
-			close(readStarted2)
-			<-releaseRead2
-		})
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, _ = cache2.get(ctx, "alice")
-	}()
-	<-readStarted2
-	store.mu.Lock()
-	store.failWrites = true
-	store.mu.Unlock()
-	if err := cache2.save(ctx, "alice", oldFilms, 1, 2); err == nil {
-		t.Fatal("expected write failure")
-	}
-	close(releaseRead2)
-	wg.Wait()
-
-	cache2.mu.Lock()
-	_, resurrected := cache2.snapshots["alice"]
-	cache2.mu.Unlock()
-	if resurrected {
-		t.Fatal("cold get resurrected snapshot after failed save")
+	if accepted < 1000 {
+		t.Fatalf("only %d reads were completed from the snapshot", accepted)
 	}
 }
 

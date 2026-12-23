@@ -82,8 +82,8 @@ type Options struct {
 	// RequestInterval spaces out every request the plugin makes across all
 	// connected accounts; zero disables throttling (tests).
 	RequestInterval time.Duration
-	// Store persists the film cache, watchlist snapshots, and diary state; nil
-	// keeps them in memory.
+	// Store persists the film cache, watchlist snapshots, and diary state. With
+	// nil, films and diary state stay in memory and every watchlist read is full.
 	Store StateStore
 	// PageBudget is how long one ListRemoteState page may spend reading pages
 	// and fetching films before it hands what it has to the host.
@@ -107,7 +107,7 @@ type Provider struct {
 	logger     hclog.Logger
 
 	films      *filmCatalog
-	watchlists *watchlistCache
+	watchlists watchlistCache
 	accounts   *accountStore
 
 	readsMu sync.Mutex
@@ -144,7 +144,7 @@ func New(opts Options) *Provider {
 		location:   location,
 		logger:     logger,
 		films:      newFilmCatalog(opts.Store, now, logger),
-		watchlists: newWatchlistCache(opts.Store, now),
+		watchlists: watchlistCache{store: opts.Store, now: now},
 		accounts:   newAccountStore(opts.Store, now),
 		reads:      map[string]*listRead{},
 	}

@@ -53,8 +53,10 @@ type listRead struct {
 	username string
 	touched  time.Time
 
-	firstPageLen int
-	pagesDone    bool
+	pagesDone bool
+
+	// last is the watchlist snapshot from before this read.
+	last watchlistSnapshot
 
 	// Incremental cursor state (ratings and diary).
 	incremental   bool
@@ -234,33 +236,54 @@ func (p *Provider) readNextListPage(ctx context.Context, client *letterboxd.Clie
 	if err != nil {
 		return err
 	}
-	if rd.Pages == 1 {
-		rd.firstPageLen = len(page.Films)
-	}
 	if rd.Next != "" && rd.stopOn != nil && rd.stopOn(page) {
 		rd.Next = ""
 		rd.stopped = true
 	}
 
-	// Watchlist shortcut: an unchanged first page and entry count lets us serve
-	// the last full read without loading the remaining pages.
-	if rd.Kind == letterboxd.ListWatchlist && rd.Pages == 1 && rd.Next != "" {
-		if cached, ok := p.watchlists.unchanged(ctx, rd.username, page.Films, page.Total); ok {
-			p.logger.Info("letterboxd watchlist unchanged; serving the last full read", "username", rd.username, "films", len(cached))
-			rd.Films = cached
-			rd.readAt = p.now()
-			rd.pagesDone = true
-			return nil
-		}
+	if rd.Kind == letterboxd.ListWatchlist {
+		return p.continueWatchlist(ctx, rd, page.Total)
 	}
-
 	if rd.Next == "" {
-		return p.finalizeListRead(ctx, rd)
+		return p.finalizeListRead(rd)
 	}
 	return nil
 }
 
-func (p *Provider) finalizeListRead(ctx context.Context, rd *listRead) error {
+// continueWatchlist ends a watchlist read as soon as the pages so far and the
+// last snapshot account for every film the site counts, and saves the result
+// when the next read can build on it. pageTotal is the count on the page just
+// read; one that differs from the first page's means the list is changing.
+func (p *Provider) continueWatchlist(ctx context.Context, rd *listRead, pageTotal int) error {
+	fullAt, changed := p.now().Unix(), rd.Pages > 1
+	if rd.Next != "" {
+		if rd.Pages == 1 {
+			rd.last = p.watchlists.load(ctx, rd.username)
+		}
+		var films []letterboxd.Poster
+		ok := false
+		if pageTotal == rd.Total {
+			films, changed, ok = rd.last.extend(rd.Films, rd.Total)
+		}
+		if !ok {
+			return nil
+		}
+		rd.Films, rd.Next, fullAt = films, "", rd.last.FullAt
+	}
+	if err := p.finalizeListRead(rd); err != nil {
+		return err
+	}
+	// A list of one page is always read whole, and one without a count can
+	// never be completed from a snapshot.
+	if changed && rd.Total >= 0 {
+		if err := p.watchlists.save(ctx, rd.username, newWatchlistSnapshot(rd.Films, fullAt)); err != nil {
+			p.logger.Warn("letterboxd watchlist snapshot not saved; the next read loads every page", "error", err)
+		}
+	}
+	return nil
+}
+
+func (p *Provider) finalizeListRead(rd *listRead) error {
 	if !rd.stopped {
 		if err := rd.CheckComplete(); err != nil {
 			return err
@@ -272,10 +295,6 @@ func (p *Provider) finalizeListRead(ctx context.Context, rd *listRead) error {
 		"incremental", rd.incremental, "films", len(rd.Films), "pages", rd.Pages)
 
 	switch rd.Kind {
-	case letterboxd.ListWatchlist:
-		if err := p.watchlists.save(ctx, rd.username, rd.Films, rd.firstPageLen, rd.Total); err != nil {
-			p.logger.Warn("letterboxd watchlist snapshot not saved; the next read loads every page", "error", err)
-		}
 	case letterboxd.ListRatings:
 		next := ratingsCursor{V: cursorVersion, Full: rd.prevRatings.Full}
 		if !rd.incremental {

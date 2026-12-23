@@ -512,9 +512,9 @@ func encodeShard(films []cachedFilm) ([]byte, []cachedFilm, error) {
 
 // --- Watchlist snapshot cache ---
 
+// watchlistSnapshot is an account's watchlist as last known, newest first.
 type watchlistSnapshot struct {
-	Total  int            `json:"t"`
-	First  int            `json:"f"`
+	// FullAt is when every page was last read.
 	FullAt int64          `json:"a"`
 	Films  []cachedPoster `json:"p"`
 }
@@ -526,99 +526,80 @@ type cachedPoster struct {
 	Name string `json:"n,omitempty"`
 }
 
-// watchlistCache keeps each account's last full watchlist read in instance
-// state (one key per account) and in memory once read. Store RPCs run outside mu;
-// ioMu serializes saves and per-key gen prevents a cold get from overwriting a
-// newer save or resurrecting one deleted on write failure.
-type watchlistCache struct {
-	store StateStore
-	now   func() time.Time
-
-	ioMu      sync.Mutex
-	mu        sync.Mutex
-	snapshots map[string]watchlistSnapshot
-	gen       map[string]uint64
-}
-
-func newWatchlistCache(store StateStore, now func() time.Time) *watchlistCache {
-	return &watchlistCache{
-		store:     store,
-		now:       now,
-		snapshots: map[string]watchlistSnapshot{},
-		gen:       map[string]uint64{},
-	}
-}
-
-func (w *watchlistCache) unchanged(ctx context.Context, username string, firstPage []letterboxd.Poster, total int) ([]letterboxd.Poster, bool) {
-	if total < 0 || len(firstPage) == 0 {
-		return nil, false
-	}
-	snap, ok := w.get(ctx, username)
-	if !ok || snap.Total != total || snap.First != len(firstPage) || len(snap.Films) != total || len(firstPage) > len(snap.Films) ||
-		w.now().Sub(time.Unix(snap.FullAt, 0)) >= watchlistFullEvery {
-		return nil, false
-	}
-	if !slices.EqualFunc(firstPage, snap.Films[:len(firstPage)], func(p letterboxd.Poster, c cachedPoster) bool { return p.LID == c.LID }) {
-		return nil, false
-	}
-	films := make([]letterboxd.Poster, len(snap.Films))
-	for i, p := range snap.Films {
-		films[i] = letterboxd.Poster{LID: p.LID, UID: p.UID, Slug: p.Slug, Name: p.Name}
-	}
-	return films, true
-}
-
-func (w *watchlistCache) save(ctx context.Context, username string, films []letterboxd.Poster, firstPage, total int) error {
-	snap := watchlistSnapshot{
-		Total:  total,
-		First:  firstPage,
-		FullAt: w.now().Unix(),
-		Films:  make([]cachedPoster, len(films)),
-	}
+func newWatchlistSnapshot(films []letterboxd.Poster, fullAt int64) watchlistSnapshot {
+	snap := watchlistSnapshot{FullAt: fullAt, Films: make([]cachedPoster, len(films))}
 	for i, f := range films {
 		snap.Films[i] = cachedPoster{LID: f.LID, UID: f.UID, Slug: f.Slug, Name: f.Name}
 	}
-	key := strings.ToLower(username)
-	w.ioMu.Lock()
-	defer w.ioMu.Unlock()
-	if err := writeJSON(ctx, w.store, watchlistKeyPrefix+key, snap); err != nil {
-		w.mu.Lock()
-		delete(w.snapshots, key)
-		w.gen[key]++
-		w.mu.Unlock()
-		return fmt.Errorf("write watchlist snapshot: %w", err)
-	}
-	w.mu.Lock()
-	w.snapshots[key] = snap
-	w.gen[key]++
-	w.mu.Unlock()
-	return nil
+	return snap
 }
 
-func (w *watchlistCache) get(ctx context.Context, username string) (watchlistSnapshot, bool) {
-	key := strings.ToLower(username)
-	w.mu.Lock()
-	if snap, ok := w.snapshots[key]; ok {
-		w.mu.Unlock()
-		return snap, true
+// extend completes the first pages of a watchlist of total films with the
+// older films of the snapshot. changed reports whether the result differs from
+// the snapshot, and ok is false when the pages do not prove what the rest is.
+//
+// The site lists films newest first, so once the pages reach a film the
+// snapshot has, everything after them was already there: the rest is the
+// snapshot's films after that one, less any removed since. The site's own count
+// says whether any were. A film added again, or an order that is not newest
+// first, breaks the pattern, and the read goes on to the next page.
+func (s watchlistSnapshot) extend(pages []letterboxd.Poster, total int) (films []letterboxd.Poster, changed, ok bool) {
+	next, added := 0, 0
+	for _, film := range pages {
+		i := slices.IndexFunc(s.Films[next:], func(c cachedPoster) bool { return c.LID == film.LID })
+		switch {
+		case i >= 0:
+			next += i + 1
+		case next > 0:
+			return nil, false, false
+		default:
+			added++
+		}
 	}
-	g := w.gen[key]
-	w.mu.Unlock()
-	snap, found, err := readJSON[watchlistSnapshot](ctx, w.store, watchlistKeyPrefix+key)
-	if err != nil || !found {
-		return watchlistSnapshot{}, false
+	// Mostly new pages are weak evidence of where the snapshot continues.
+	if 2*added > len(pages) || len(pages)+len(s.Films)-next != total {
+		return nil, false, false
 	}
-	w.mu.Lock()
-	if w.gen[key] == g {
-		w.snapshots[key] = snap
-	} else if cur, ok := w.snapshots[key]; ok {
-		snap = cur
-	} else {
-		w.mu.Unlock()
-		return watchlistSnapshot{}, false
+	films = slices.Grow(slices.Clone(pages), len(s.Films)-next)
+	for _, p := range s.Films[next:] {
+		films = append(films, letterboxd.Poster{LID: p.LID, UID: p.UID, Slug: p.Slug, Name: p.Name})
 	}
-	w.mu.Unlock()
-	return snap, true
+	return films, added > 0 || next != len(pages), true
+}
+
+// watchlistCache keeps each account's watchlist snapshot in instance state,
+// one key per account.
+type watchlistCache struct {
+	store StateStore
+	now   func() time.Time
+}
+
+func watchlistKey(username string) string { return watchlistKeyPrefix + strings.ToLower(username) }
+
+// load returns the account's snapshot, or an empty one when there is none or
+// a full read is due.
+func (w watchlistCache) load(ctx context.Context, username string) watchlistSnapshot {
+	snap, found, err := readJSON[watchlistSnapshot](ctx, w.store, watchlistKey(username))
+	if err != nil || !found || w.now().Sub(time.Unix(snap.FullAt, 0)) >= watchlistFullEvery {
+		return watchlistSnapshot{}
+	}
+	return snap
+}
+
+func (w watchlistCache) save(ctx context.Context, username string, snap watchlistSnapshot) error {
+	return writeJSON(ctx, w.store, watchlistKey(username), snap)
+}
+
+// remove takes films the plugin removed on the site out of the snapshot, so
+// the next read does not have to look for what is gone.
+func (w watchlistCache) remove(ctx context.Context, username string, lids []string) error {
+	snap := w.load(ctx, username)
+	known := len(snap.Films)
+	snap.Films = slices.DeleteFunc(snap.Films, func(p cachedPoster) bool { return slices.Contains(lids, p.LID) })
+	if len(snap.Films) == known {
+		return nil
+	}
+	return w.save(ctx, username, snap)
 }
 
 // --- Per-account diary state ---

@@ -50,6 +50,11 @@ func (p *Provider) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApply
 		}
 		results = append(results, result)
 	}
+	if len(batch.removed) > 0 {
+		if err := p.watchlists.remove(ctx, sess.username, batch.removed); err != nil {
+			p.logger.Warn("letterboxd watchlist snapshot not updated; the next read loads more pages", "error", err)
+		}
+	}
 	if paused == nil {
 		if batchFault := batch.verifyWritable(ctx); batchFault != nil {
 			return &pluginv1.WatchSyncApplyEventsResponse{Fault: batchFault, UpdatedCredentials: sess.updated()}, nil
@@ -71,6 +76,8 @@ type writeBatch struct {
 	// with refusedSlug carrying the film's slug so CSRF avoids the front page.
 	refused     bool
 	refusedSlug string
+	// removed is the LIDs taken off the watchlist.
+	removed []string
 }
 
 // write sends one write for a film. A refusal can be about this film or a dead
@@ -173,6 +180,9 @@ func (b *writeBatch) applyWatchlist(ctx context.Context, event *pluginv1.WatchSy
 		return early
 	}
 	err := b.write(target.slug, func() error { return b.client.SetInWatchlist(ctx, target.lid, target.slug, in) })
+	if err == nil && !in {
+		b.removed = append(b.removed, target.lid)
+	}
 	return b.writeResult(event, target, err, false)
 }
 

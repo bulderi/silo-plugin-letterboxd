@@ -588,7 +588,7 @@ func (r Relation) IsRewatch(day time.Time) bool {
 // FilmRelation asks the endpoint the site's Log form asks, by the film's UID.
 func (c *Client) FilmRelation(ctx context.Context, uid string) (Relation, error) {
 	if !filmUIDPattern.MatchString(uid) {
-		return Relation{}, fmt.Errorf("film uid %q: %w", uid, ErrUnexpectedPage)
+		return Relation{}, fmt.Errorf("film uid: %w", ErrUnexpectedPage)
 	}
 	body, err := c.getJSON(ctx, "/s/check-viewingable-relation?viewingableUID="+url.QueryEscape(uid))
 	if err != nil {
@@ -966,12 +966,12 @@ func (c *Client) send(ctx context.Context, r request) (response, error) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return response{}, ctxErr
 		}
-		return response{}, fmt.Errorf("letterboxd %s %s: %w", r.method, cleanPath, err)
+		return response{}, fmt.Errorf("letterboxd %s %s: %w", r.method, cleanPath, safeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := readBoundedBody(resp.Body, maxBodyBytes, errBodyLimit)
 	if err != nil {
-		return response{}, fmt.Errorf("read letterboxd %s %s: %w", r.method, cleanPath, err)
+		return response{}, fmt.Errorf("read letterboxd %s %s: %w", r.method, cleanPath, safeTransportError(err))
 	}
 	final := r.path
 	if resp.Request != nil && resp.Request.URL != nil {

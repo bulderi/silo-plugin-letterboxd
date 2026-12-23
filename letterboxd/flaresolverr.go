@@ -87,26 +87,20 @@ func (f *FlareSolverr) get(ctx context.Context, pageURL string) (int, *url.URL, 
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return 0, nil, nil, ctxErr
 		}
-		// Unwrap *url.Error so f.endpoint (which may carry credentials or a
-		// secret path prefix) never appears in logs or returned errors.
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			return 0, nil, nil, fmt.Errorf("flaresolverr: %w", urlErr.Err)
-		}
-		return 0, nil, nil, fmt.Errorf("flaresolverr: %w", err)
+		return 0, nil, nil, fmt.Errorf("flaresolverr: %w", safeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	// The markup arrives escaped inside JSON, so allow for some growth.
 	raw, err := readBoundedBody(resp.Body, 2*maxBodyBytes, errSolverAnswerLimit)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("read flaresolverr answer: %w", err)
+		return 0, nil, nil, fmt.Errorf("read flaresolverr answer: %w", safeTransportError(err))
 	}
 	var answer solverAnswer
 	if err := json.Unmarshal(raw, &answer); err != nil {
 		return 0, nil, nil, fmt.Errorf("flaresolverr answered %d without JSON", resp.StatusCode)
 	}
 	if answer.Status != "ok" {
-		return 0, nil, nil, fmt.Errorf("flaresolverr: %s", answer.Message)
+		return 0, nil, nil, fmt.Errorf("flaresolverr: %.*q", maxSolverMessage, answer.Message)
 	}
 	if len(answer.Solution.Response) > maxBodyBytes {
 		return 0, nil, nil, errors.New("flaresolverr page exceeded size limit")

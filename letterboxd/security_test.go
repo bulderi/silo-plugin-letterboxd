@@ -3,17 +3,55 @@ package letterboxd_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"io"
+	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
 	"github.com/bulderi/silo-plugin-letterboxd/letterboxd"
 )
+
+// TestMain makes httptest's certificate trusted for the whole run: Go reads
+// SSL_CERT_FILE once, and the client under test takes no certificate pool.
+func TestMain(m *testing.M) {
+	os.Exit(func() int {
+		srv := httptest.NewTLSServer(http.NotFoundHandler())
+		ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		srv.Close()
+		dir, err := os.MkdirTemp("", "letterboxd-ca")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		file := filepath.Join(dir, "ca.pem")
+		if err := os.WriteFile(file, ca, 0o600); err != nil {
+			log.Fatal(err)
+		}
+		if err := os.Setenv("SSL_CERT_FILE", file); err != nil {
+			log.Fatal(err)
+		}
+		return m.Run()
+	}())
+}
 
 func newChallengedSite(t *testing.T) *fakesite.Site {
 	t.Helper()
@@ -256,6 +294,194 @@ func TestSecurityCookieAndCSRFRedaction(t *testing.T) {
 	srv.Close()
 	err = client.Home(ctx)
 	assertNoLeak(t, "transport failure", err)
+}
+
+// answerRaw answers every request with these bytes and closes the connection.
+func answerRaw(raw string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte(raw))
+		_ = conn.Close()
+	}
+}
+
+// Errors end up in the log. The HTTP libraries quote what they could not
+// parse, which can be a rotated cookie or megabytes of a page.
+func TestSecurityErrorsLeaveOutWhatTheServerSent(t *testing.T) {
+	ctx := context.Background()
+	const secret = "SERVER-SENT-SECRET"
+	junk := strings.Repeat(secret, 100_000)
+
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("want an error")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secret) || len(msg) > 1000 {
+			t.Errorf("error of %d bytes quotes the answer: %.200s", len(msg), msg)
+		}
+	}
+	for name, raw := range map[string]string{
+		"status line":   junk + "\r\n\r\n",
+		"header line":   "HTTP/1.1 200 OK\r\nset-cookie letterboxd.user.CURRENT=" + junk + "\r\n\r\n",
+		"location":      "HTTP/1.1 302 Found\r\nlocation: http://[" + junk + "\r\ncontent-length: 0\r\n\r\n",
+		"chunk of body": "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n" + junk + "\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(answerRaw(raw))
+			defer srv.Close()
+			client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.FilmByExternalID(ctx, "tmdb", "1")
+			check(t, err)
+		})
+		t.Run("FlareSolverr "+name, func(t *testing.T) {
+			client := clientWithSolverHandler(t, newChallengedSite(t), answerRaw(raw))
+			_, err := client.Film(ctx, "the-quiet-harbor")
+			if !errors.Is(err, letterboxd.ErrChallenge) {
+				t.Errorf("err = %.200v, want ErrChallenge", err)
+			}
+			check(t, err)
+		})
+	}
+
+	t.Run("HTTP/2 cookie with a control character", func(t *testing.T) {
+		client, err := letterboxd.New(letterboxd.Options{BaseURL: serveBadHTTP2Cookie(t, secret)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = client.Home(ctx)
+		check(t, err)
+		if !strings.Contains(err.Error(), "not valid HTTP") {
+			t.Errorf("err = %v, want the answer refused as invalid", err)
+		}
+	})
+
+	t.Run("FlareSolverr message is cut short", func(t *testing.T) {
+		client := clientWithSolverHandler(t, newChallengedSite(t), func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "error", "message": "Timeout after 60.0 seconds. " + junk,
+			})
+		})
+		_, err := client.Film(ctx, "the-quiet-harbor")
+		if err == nil || !strings.Contains(err.Error(), "Timeout after 60.0 seconds.") || len(err.Error()) > 1000 {
+			t.Errorf("err = %.300v, want the start of the message only", err)
+		}
+	})
+
+	t.Run("oversized film slug is refused", func(t *testing.T) {
+		page := strings.ReplaceAll(string(fixture(t, "watchlist_page2.html")), `data-item-slug="`, `data-item-slug="`+strings.Repeat("a", 5000))
+		client := clientServing(t, map[string][]byte{"/samplemember/watchlist/": []byte(page)})
+		if _, err := client.ListPage(ctx, letterboxd.ListWatchlist, "/samplemember/watchlist/"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
+			t.Errorf("err = %.200v, want ErrUnexpectedPage", err)
+		}
+	})
+}
+
+// A failure the server has no part in keeps its reason, so the log still
+// tells why Letterboxd could not be reached.
+func TestTransportErrorsKeepTheirReason(t *testing.T) {
+	ctx := context.Background()
+	home := func(url string) string {
+		t.Helper()
+		client, err := letterboxd.New(letterboxd.Options{BaseURL: url})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = client.Home(ctx); err == nil {
+			t.Fatalf("%s answered", url)
+		}
+		return err.Error()
+	}
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	if msg := home(closed.URL); !strings.Contains(msg, "connection refused") {
+		t.Errorf("refused connection: %s", msg)
+	}
+	// Also the check that a certificate nobody vouches for never gets the cookie.
+	untrusted := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("a request reached a server with an untrusted certificate")
+	}))
+	untrusted.Config.ErrorLog = log.New(io.Discard, "", 0)
+	untrusted.TLS = &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}}
+	untrusted.StartTLS()
+	defer untrusted.Close()
+	if msg := home(untrusted.URL); !strings.Contains(msg, "certificate") {
+		t.Errorf("untrusted certificate: %s", msg)
+	}
+	hangUp := httptest.NewServer(answerRaw(""))
+	defer hangUp.Close()
+	if msg := home(hangUp.URL); !strings.Contains(msg, "closed") {
+		t.Errorf("closed connection: %s", msg)
+	}
+}
+
+// selfSigned is a certificate for 127.0.0.1 that no test pool trusts.
+func selfSigned(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// serveBadHTTP2Cookie is an HTTP/2 server, which httptest cannot make send an
+// invalid header, whose answer sets a session cookie holding secret and a
+// control character. TestMain makes its certificate trusted.
+func serveBadHTTP2Cookie(t *testing.T, secret string) string {
+	t.Helper()
+	helper := httptest.NewTLSServer(http.NotFoundHandler())
+	cert := helper.TLS.Certificates[0]
+	helper.Close()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
+			return
+		}
+		framer := http2.NewFramer(conn, conn)
+		_ = framer.WriteSettings()
+		for {
+			frame, err := framer.ReadFrame()
+			if err != nil {
+				return
+			}
+			if frame.Header().Type != http2.FrameHeaders {
+				continue
+			}
+			var block bytes.Buffer
+			enc := hpack.NewEncoder(&block)
+			_ = enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+			_ = enc.WriteField(hpack.HeaderField{Name: "set-cookie", Value: "letterboxd.user.CURRENT=" + secret + "\x01"})
+			_ = framer.WriteHeaders(http2.HeadersFrameParam{
+				StreamID: frame.Header().StreamID, BlockFragment: block.Bytes(), EndHeaders: true, EndStream: true,
+			})
+		}
+	}()
+	return "https://" + ln.Addr().String()
 }
 
 func TestSecurityResponseBodyLimits(t *testing.T) {

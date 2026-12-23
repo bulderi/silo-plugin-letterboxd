@@ -53,6 +53,10 @@ type FilmPage struct {
 	IMDbID   string
 }
 
+// maxSlugBytes is far above any real film slug. Errors and log lines name the
+// slug, so a longer one is not taken from a page.
+const maxSlugBytes = 1024
+
 // maxHeadingBytes bounds text accumulated from an unclosed heading tag.
 const maxHeadingBytes = 4096
 
@@ -398,7 +402,7 @@ func slugFromFilmURL(raw string) string {
 // validSlug reports whether s is a non-empty film slug without path or URL
 // delimiters.
 func validSlug(s string) bool {
-	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/?#")
+	return s != "" && len(s) <= maxSlugBytes && s != "." && s != ".." && !strings.ContainsAny(s, "/?#")
 }
 
 // imdbIDFromURL extracts an IMDb title ID (e.g. "tt5550001") from an http(s)

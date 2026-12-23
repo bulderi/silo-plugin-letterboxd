@@ -3,7 +3,7 @@
 Notable changes to the Letterboxd watch-provider plugin. Versions follow
 `version` in `manifest.json`; each release is tagged `v<version>`.
 
-## Unreleased
+## 1.0.2 — 2026-12-23
 
 - Watchlists of more than about 2,900 films no longer load every page on every
   sync. The saved copy of such a list was too large for Silo to store.

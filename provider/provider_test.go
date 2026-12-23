@@ -31,6 +31,7 @@ type memStore struct {
 	mu       sync.Mutex
 	values   map[string][]byte
 	reads    int
+	writes   int
 	keyReads map[string]int
 }
 
@@ -56,6 +57,7 @@ func (m *memStore) Write(_ context.Context, key string, value []byte) error {
 	if _, exists := m.values[key]; !exists && len(m.values) >= 256 {
 		return fmt.Errorf("instance state key limit exceeded")
 	}
+	m.writes++
 	m.values[key] = append([]byte(nil), value...)
 	return nil
 }
@@ -77,7 +79,7 @@ func (c *stepClock) Now() time.Time {
 }
 
 type harness struct {
-	t     *testing.T
+	t     testing.TB
 	site  *fakesite.Site
 	store *memStore
 	p     *provider.Provider
@@ -86,7 +88,7 @@ type harness struct {
 	settings map[string]string
 }
 
-func newHarness(t *testing.T, opts ...func(*provider.Options)) *harness {
+func newHarness(t testing.TB, opts ...func(*provider.Options)) *harness {
 	t.Helper()
 	site := fakesite.New(t)
 	site.AddFilms(testFilms...)

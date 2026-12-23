@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -61,6 +63,8 @@ type Site struct {
 
 	// URL is the base URL to point a client at.
 	URL string
+
+	connections atomic.Int64
 
 	mu             sync.Mutex
 	username       string
@@ -112,7 +116,13 @@ func New(t testing.TB) *Site {
 		ratings:    map[string]int{},
 		watched:    map[string]bool{},
 	}
-	s.srv = httptest.NewServer(http.HandlerFunc(s.serve))
+	s.srv = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
+	s.srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			s.connections.Add(1)
+		}
+	}
+	s.srv.Start()
 	t.Cleanup(s.srv.Close)
 	s.URL = s.srv.URL
 	return s
@@ -386,6 +396,9 @@ func (s *Site) Requests() []string {
 	defer s.mu.Unlock()
 	return append([]string(nil), s.requests...)
 }
+
+// Connections counts the connections opened to the site so far.
+func (s *Site) Connections() int { return int(s.connections.Load()) }
 
 // CountRequests counts requests whose "METHOD path" starts with prefix.
 func (s *Site) CountRequests(prefix string) int {

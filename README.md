@@ -93,7 +93,9 @@ its browser instead.
 
 FlareSolverr never gets anyone's cookie, so it only loads public pages. The
 watchlist and the check before a diary entry can hold private entries, so they
-never go through it. Leave the setting empty to talk only to letterboxd.com.
+never go through it. The plugin trusts the pages FlareSolverr returns, so use
+only one you run yourself. Leave the setting empty to talk only to
+letterboxd.com.
 
 ---
 

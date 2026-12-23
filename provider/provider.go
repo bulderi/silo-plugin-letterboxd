@@ -297,12 +297,25 @@ func (p *Provider) connect(sess *session, cookies letterboxd.Session) error {
 	return nil
 }
 
-// keep saves the session for the account's next call. Only a call the site
-// answered normally does, so one that failed is followed by a clean start.
+// keep saves the session for the account's next call, and forgets it once it is
+// too old to reuse: it holds the member's cookies, and a disconnected account
+// makes no more calls. Only a call the site answered normally keeps its
+// session, so one that failed is followed by a clean start.
 func (p *Provider) keep(sess *session) {
+	left := sess.created.Add(sessionTTL).Sub(p.now())
+	if left <= 0 {
+		return
+	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.idle[sess.username] = sess
+	p.mu.Unlock()
+	time.AfterFunc(left, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.idle[sess.username] == sess {
+			delete(p.idle, sess.username)
+		}
+	})
 }
 
 // updated returns the credentials to persist when the site rotated the

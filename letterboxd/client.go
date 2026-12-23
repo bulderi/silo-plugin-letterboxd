@@ -423,13 +423,27 @@ type ListReader struct {
 	// Next is the path of the next page, or "" after the last one.
 	Next string
 
+	member                 string // the member's page, which every list page is under
 	seenPaths, seenEntries map[string]bool
+}
+
+// nextPagePattern is a next-page link's path below the member's page. No
+// segment may start with a dot unless a digit follows, as in "rated/.5-5".
+var nextPagePattern = regexp.MustCompile(`^(?:(?:[A-Za-z0-9_-]|\.[0-9])[A-Za-z0-9._-]*/)+page/[0-9]{1,4}/$`)
+
+// ownPage reports whether a next-page link stays on the member's pages. The
+// request for it carries the member's cookie, but the page it comes from may
+// have come through FlareSolverr.
+func (r *ListReader) ownPage(path string) bool {
+	n := len(r.member)
+	return len(path) > n && strings.EqualFold(path[:n], r.member) && nextPagePattern.MatchString(path[n:])
 }
 
 // NewListReader starts at the first page of a member's list.
 func NewListReader(kind ListKind, username string) *ListReader {
 	return &ListReader{
 		Kind: kind, Total: -1, Next: ListPath(kind, username),
+		member:    memberPath(username) + "/",
 		seenPaths: map[string]bool{}, seenEntries: map[string]bool{},
 	}
 }
@@ -442,6 +456,9 @@ func (r *ListReader) ReadPage(ctx context.Context, c *Client) (ListPage, error) 
 	page, err := c.ListPage(ctx, r.Kind, r.Next)
 	if err != nil {
 		return ListPage{}, err
+	}
+	if page.NextPath != "" && !r.ownPage(page.NextPath) {
+		return ListPage{}, fmt.Errorf("%s next-page link: %w", r.Kind, ErrUnexpectedPage)
 	}
 	r.seenPaths[r.Next] = true
 	if r.Pages == 0 {

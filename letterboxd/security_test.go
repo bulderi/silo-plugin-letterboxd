@@ -185,6 +185,58 @@ func TestSecurityRedirectOriginConfinement(t *testing.T) {
 	})
 }
 
+// Pages from FlareSolverr are followed by requests that carry the member's
+// cookie, so a page must not choose where those go.
+func TestSecurityNextPageStaysOnTheMembersPages(t *testing.T) {
+	ctx := context.Background()
+	root := letterboxd.ListPath(letterboxd.ListRatings, "samplemember")
+
+	readWithNext := func(t *testing.T, next string) (*fakesite.Site, error) {
+		t.Helper()
+		site := newChallengedSite(t)
+		site.Challenge(root, true)
+		page := strings.Replace(string(fixture(t, "ratings_page1.html")), `class="next" href="`, `class="next" href="`+next+`" data-was="`, 1)
+		client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "ok",
+				"solution": map[string]any{
+					"url": site.URL + root, "status": http.StatusOK, "response": page,
+				},
+			})
+		})
+		client.SetSession(letterboxd.Session{Remember: site.IssueRememberCookie()})
+		_, err := client.ReadList(ctx, letterboxd.ListRatings, "samplemember")
+		return site, err
+	}
+
+	for _, next := range []string{
+		"/user/some-action/?confirm=1",
+		"/user/some-action/page/2/",
+		"/samplemember/../user/some-action/page/2/",
+		"/samplemember/./films/page/2/",
+		"/samplemember/%2e%2e/user/page/2/",
+		"/samplemember/films/page/2/?confirm=1",
+		"/samplemember/films/page/2/#x",
+		"/samplemember/films/some-action/",
+		"/samplemember-two/films/page/2/",
+		"samplemember/films/page/2/",
+	} {
+		site, err := readWithNext(t, next)
+		if !errors.Is(err, letterboxd.ErrUnexpectedPage) {
+			t.Errorf("%s: err = %v, want ErrUnexpectedPage", next, err)
+		}
+		if requests := site.Requests(); len(requests) != 1 {
+			t.Errorf("%s: requests = %v, want only the list's first page", next, requests)
+		}
+	}
+
+	// The site may write the name with the member's own capitals.
+	next := "/SampleMember/films/rated/.5-5/by/rated-date/page/2/"
+	if site, _ := readWithNext(t, next); len(site.Requests()) != 2 {
+		t.Errorf("%s was not followed: %v", next, site.Requests())
+	}
+}
+
 func TestSecurityFlareSolverrCredentialRedaction(t *testing.T) {
 	ctx := context.Background()
 	site := newChallengedSite(t)

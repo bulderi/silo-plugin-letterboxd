@@ -301,8 +301,10 @@ func TestReadListPaginationGuards(t *testing.T) {
 
 	// Cyclic pagination stops instead of looping forever.
 	loopPage := strings.Replace(string(fixture(t, "watchlist_page1.html")),
-		"/samplemember/watchlist/page/2/", "/samplemember/watchlist/", 1)
-	loopClient := clientServing(t, map[string][]byte{"/samplemember/watchlist/": []byte(loopPage)})
+		"/samplemember/watchlist/page/2/", "/samplemember/watchlist/page/1/", 1)
+	loopClient := clientServing(t, map[string][]byte{
+		"/samplemember/watchlist/": []byte(loopPage), "/samplemember/watchlist/page/1/": []byte(loopPage),
+	})
 	if _, err := loopClient.ReadList(ctx, letterboxd.ListWatchlist, "samplemember"); err == nil || !strings.Contains(err.Error(), "did not end") {
 		t.Fatalf("cyclic pagination = %v, want pagination error", err)
 	}

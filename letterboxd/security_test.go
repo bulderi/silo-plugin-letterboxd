@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -19,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -594,6 +596,35 @@ func TestSecurityResponseBodyLimits(t *testing.T) {
 			t.Fatalf("oversized solver page = %v, want ErrChallenge wrapping size limit", err)
 		}
 	})
+}
+
+// A list whose pages never end must not fill the memory the plugin shares
+// with Silo.
+func TestSecurityListSizeLimit(t *testing.T) {
+	const perPage = 40_000
+	pages := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		pages++
+		var page strings.Builder
+		page.WriteString(`<script>person = { username: "" };</script><a class="next" href="/samplemember/films/page/` + strconv.Itoa(pages+1) + `/"></a>`)
+		for i := range perPage {
+			fmt.Fprintf(&page, `<li class="griditem"><i data-component-class="LazyPoster" data-item-slug="a" `+
+				`data-postered-identifier='{"lid":"%dx%d","type":"film"}'></i><b class="rating rated-7"></b></li>`, pages, i)
+		}
+		_, _ = io.WriteString(w, page.String())
+	}))
+	defer srv.Close()
+	client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := letterboxd.NewListReader(letterboxd.ListRatings, "samplemember")
+	for err == nil && pages < 6 {
+		_, err = list.ReadPage(context.Background(), client)
+	}
+	if err == nil || len(list.Films) > 100_000+perPage {
+		t.Fatalf("read %d films from %d pages, err = %v; want the read to stop after 100,000", len(list.Films), pages, err)
+	}
 }
 
 func TestSecurityParserHardening(t *testing.T) {

@@ -38,6 +38,9 @@ const (
 	maxBodyBytes = 8 << 20
 	// maxListPages bounds a read if pagination ever loops.
 	maxListPages = 1000
+	// maxListFilms bounds what a read holds in memory. Silo refuses a list
+	// with more items.
+	maxListFilms = 100_000
 )
 
 var (
@@ -475,6 +478,9 @@ func (r *ListReader) ReadPage(ctx context.Context, c *Client) (ListPage, error) 
 			r.seenEntries[key] = true
 			r.Films = append(r.Films, film)
 		}
+	}
+	if len(r.Films) > maxListFilms {
+		return ListPage{}, fmt.Errorf("letterboxd list has more than %d entries", maxListFilms)
 	}
 	return page, nil
 }

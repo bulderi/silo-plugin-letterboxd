@@ -3,6 +3,26 @@
 Notable changes to the Letterboxd watch-provider plugin. Versions follow
 `version` in `manifest.json`; each release is tagged `v<version>`.
 
+## 1.0.3 — 2026-12-23
+
+Fixes from a security review. No sign of any of these being exploited, and no
+one needs to connect again.
+
+- Error messages, which are logged, no longer quote what a server sent. A
+  malformed `Set-Cookie` header from Letterboxd could put the session cookie in
+  Silo's log, and a broken page could write megabytes to it.
+- Next-page links are followed only on the member's own pages. A compromised
+  FlareSolverr service could send a request with the member's cookie to any
+  Letterboxd address. Servers without FlareSolverr were not affected.
+- An account's cookies are forgotten 30 minutes after the connection was
+  opened. Since 1.0.2 they stayed in memory until the plugin stopped, even
+  after the account was disconnected.
+- A list read stops after 100,000 entries, the most Silo accepts, so an endless
+  list cannot use up the server's memory.
+- `lbcheck -debug` hides a value that its size limit cuts off.
+- Corrected `SECURITY.md`, the README, and the setup text: Silo stores the
+  cookie encrypted but not the username.
+
 ## 1.0.2 — 2026-12-23
 
 - Watchlists of more than about 2,900 films no longer load every page on every

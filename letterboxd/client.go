@@ -139,7 +139,6 @@ func (t *Throttle) release(slot time.Time) {
 type Options struct {
 	BaseURL  string
 	Throttle *Throttle
-	Timeout  time.Duration
 	// FlareSolverr loads a challenged public page in a signed-out browser.
 	// Nil means a challenge is an error.
 	FlareSolverr *FlareSolverr
@@ -176,13 +175,9 @@ func New(opts Options) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse base URL: %w", err)
 	}
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
 	hc, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(),
 		tls_client.WithClientProfile(profiles.Chrome_152),
-		tls_client.WithTimeoutSeconds(int(timeout/time.Second)),
+		tls_client.WithTimeoutSeconds(30),
 		tls_client.WithCookieJar(tls_client.NewCookieJar()),
 		tls_client.WithCustomRedirectFunc(stayOnSite(base)),
 	)
@@ -416,45 +411,78 @@ func (c *Client) ListPage(ctx context.Context, kind ListKind, path string) (List
 	return c.fetchListPage(ctx, list.name, path, list.solvable, list.parse)
 }
 
+// ListReader reads a member's list page by page, in the site's order.
+type ListReader struct {
+	Kind ListKind
+	// Films is every entry read so far, each once.
+	Films []Poster
+	// Total is the entry count the first page reports, or -1.
+	Total int
+	// Pages counts the pages read.
+	Pages int
+	// Next is the path of the next page, or "" after the last one.
+	Next string
+
+	seenPaths, seenEntries map[string]bool
+}
+
+// NewListReader starts at the first page of a member's list.
+func NewListReader(kind ListKind, username string) *ListReader {
+	return &ListReader{
+		Kind: kind, Total: -1, Next: ListPath(kind, username),
+		seenPaths: map[string]bool{}, seenEntries: map[string]bool{},
+	}
+}
+
+// ReadPage loads the next page and adds its entries to Films.
+func (r *ListReader) ReadPage(ctx context.Context, c *Client) (ListPage, error) {
+	if r.Pages >= maxListPages || r.seenPaths[r.Next] {
+		return ListPage{}, errors.New("letterboxd list pagination did not end")
+	}
+	page, err := c.ListPage(ctx, r.Kind, r.Next)
+	if err != nil {
+		return ListPage{}, err
+	}
+	r.seenPaths[r.Next] = true
+	if r.Pages == 0 {
+		r.Total = page.Total
+	}
+	r.Pages++
+	r.Next = page.NextPath
+	for _, film := range page.Films {
+		key := film.LID
+		if r.Kind == ListDiary {
+			key = film.ViewingID
+		}
+		if !r.seenEntries[key] {
+			r.seenEntries[key] = true
+			r.Films = append(r.Films, film)
+		}
+	}
+	return page, nil
+}
+
+// CheckComplete reports ErrIncompleteList when Films does not add up to Total.
+func (r *ListReader) CheckComplete() error {
+	if r.Total >= 0 && len(r.Films) != r.Total {
+		return fmt.Errorf("read %d films, site reports %d: %w", len(r.Films), r.Total, ErrIncompleteList)
+	}
+	return nil
+}
+
 // ReadList reads every page of a member's list in the site's order and checks
 // that the films read match the entry count reported by the first page.
 func (c *Client) ReadList(ctx context.Context, kind ListKind, username string) ([]Poster, error) {
-	next := ListPath(kind, username)
-	if next == "" {
-		return nil, fmt.Errorf("%s: %w", kind, ErrUnexpectedPage)
-	}
-	seenPaths := map[string]bool{}
-	seenEntries := map[string]bool{}
-	var films []Poster
-	total := -1
-	for pages := 0; next != ""; pages++ {
-		if pages >= maxListPages || seenPaths[next] {
-			return nil, errors.New("letterboxd list pagination did not end")
-		}
-		page, err := c.ListPage(ctx, kind, next)
-		if err != nil {
+	r := NewListReader(kind, username)
+	for more := true; more; more = r.Next != "" {
+		if _, err := r.ReadPage(ctx, c); err != nil {
 			return nil, err
 		}
-		if pages == 0 {
-			total = page.Total
-		}
-		seenPaths[next] = true
-		for _, film := range page.Films {
-			key := film.LID
-			if kind == ListDiary {
-				key = film.ViewingID
-			}
-			if !seenEntries[key] {
-				seenEntries[key] = true
-				films = append(films, film)
-			}
-		}
-		next = page.NextPath
 	}
-	if total >= 0 && len(films) != total {
-		return nil, fmt.Errorf("read %d films, site reports %d: %w", len(films), total, ErrIncompleteList)
+	if err := r.CheckComplete(); err != nil {
+		return nil, err
 	}
-	return films, nil
+	return r.Films, nil
 }
 
 func (c *Client) fetchListPage(ctx context.Context, name, path string, solvable bool, parse func([]byte) (ListPage, error)) (ListPage, error) {

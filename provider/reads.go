@@ -19,8 +19,6 @@ import (
 )
 
 const (
-	// maxListPages bounds a read if pagination ever loops.
-	maxListPages = 1000
 	// maxWarningBytes keeps each note under the host's 300-byte limit per page
 	// warning, so the host never cuts one off mid-title.
 	maxWarningBytes = 280
@@ -51,17 +49,11 @@ type diaryCursor struct {
 // page before emitting any film, so a film removed on Letterboxd while the
 // host is paging cannot shift the list and make another film look removed.
 type listRead struct {
+	*letterboxd.ListReader
 	username string
-	kind     letterboxd.ListKind
 	touched  time.Time
 
-	// HTML pagination state.
-	nextPath     string
-	pages        int
-	seenPaths    map[string]bool
-	seenEntries  map[string]bool
 	firstPageLen int
-	total        int
 	pagesDone    bool
 
 	// Incremental cursor state (ratings and diary).
@@ -74,17 +66,16 @@ type listRead struct {
 	diaryPlayCnts map[string]int
 
 	// Film resolution state once pagesDone is true.
-	films  []letterboxd.Poster
 	offset int
 	readAt time.Time
 }
 
 func (r *listRead) completeSnapshot() bool {
-	return r.kind == letterboxd.ListWatchlist || (r.kind == letterboxd.ListRatings && !r.incremental)
+	return r.Kind == letterboxd.ListWatchlist || (r.Kind == letterboxd.ListRatings && !r.incremental)
 }
 
 func (r *listRead) finished() bool {
-	return r.pagesDone && r.offset >= len(r.films)
+	return r.pagesDone && r.offset >= len(r.Films)
 }
 
 // ListRemoteState returns the watchlist, ratings, or diary over one or more
@@ -134,8 +125,8 @@ func (p *Provider) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncL
 	var items []*pluginv1.WatchSyncRemoteState
 	warnings := pageWarnings{kind: kind}
 	complete := rd.completeSnapshot()
-	for rd.pagesDone && rd.offset < len(rd.films) {
-		poster := rd.films[rd.offset]
+	for rd.pagesDone && rd.offset < len(rd.Films) {
+		poster := rd.Films[rd.offset]
 		// Only network work spends the page budget.
 		film, fetched, stale, err := p.films.resolvePoster(ctx, sess.client, poster, !worked || p.now().Before(deadline))
 		if errors.Is(err, errBudgetExceeded) {
@@ -192,13 +183,9 @@ func (p *Provider) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncL
 
 func (p *Provider) newListRead(username string, kind letterboxd.ListKind, rawCursor string, now time.Time) *listRead {
 	rd := &listRead{
-		username:    username,
-		kind:        kind,
-		touched:     now,
-		nextPath:    letterboxd.ListPath(kind, username),
-		seenPaths:   map[string]bool{},
-		seenEntries: map[string]bool{},
-		total:       -1,
+		ListReader: letterboxd.NewListReader(kind, username),
+		username:   username,
+		touched:    now,
 	}
 	switch kind {
 	case letterboxd.ListRatings:
@@ -240,68 +227,53 @@ func (p *Provider) newListRead(username string, kind letterboxd.ListKind, rawCur
 }
 
 func (p *Provider) readNextListPage(ctx context.Context, client *letterboxd.Client, rd *listRead) error {
-	if rd.pages >= maxListPages || rd.seenPaths[rd.nextPath] {
-		return errors.New("letterboxd list pagination did not end")
-	}
-	page, err := client.ListPage(ctx, rd.kind, rd.nextPath)
+	page, err := rd.ReadPage(ctx, client)
 	if errors.Is(err, letterboxd.ErrForbidden) {
 		return errCookieInvalid
 	}
 	if err != nil {
 		return err
 	}
-	rd.seenPaths[rd.nextPath] = true
-	rd.pages++
-	if rd.pages == 1 {
-		rd.total = page.Total
+	if rd.Pages == 1 {
 		rd.firstPageLen = len(page.Films)
 	}
-	for _, film := range page.Films {
-		key := film.LID
-		if rd.kind == letterboxd.ListDiary {
-			key = film.ViewingID
-		}
-		if !rd.seenEntries[key] {
-			rd.seenEntries[key] = true
-			rd.films = append(rd.films, film)
-		}
-	}
-	rd.nextPath = page.NextPath
-	if rd.nextPath != "" && rd.stopOn != nil && rd.stopOn(page) {
-		rd.nextPath = ""
+	if rd.Next != "" && rd.stopOn != nil && rd.stopOn(page) {
+		rd.Next = ""
 		rd.stopped = true
 	}
 
 	// Watchlist shortcut: an unchanged first page and entry count lets us serve
 	// the last full read without loading the remaining pages.
-	if rd.kind == letterboxd.ListWatchlist && rd.pages == 1 && rd.nextPath != "" {
+	if rd.Kind == letterboxd.ListWatchlist && rd.Pages == 1 && rd.Next != "" {
 		if cached, ok := p.watchlists.unchanged(ctx, rd.username, page.Films, page.Total); ok {
 			p.logger.Info("letterboxd watchlist unchanged; serving the last full read", "username", rd.username, "films", len(cached))
-			rd.films = cached
+			rd.Films = cached
 			rd.readAt = p.now()
 			rd.pagesDone = true
 			return nil
 		}
 	}
 
-	if rd.nextPath == "" {
+	if rd.Next == "" {
 		return p.finalizeListRead(ctx, rd)
 	}
 	return nil
 }
 
 func (p *Provider) finalizeListRead(ctx context.Context, rd *listRead) error {
-	if !rd.stopped && rd.total >= 0 && len(rd.films) != rd.total {
-		return fmt.Errorf("read %d films, site reports %d: %w", len(rd.films), rd.total, letterboxd.ErrIncompleteList)
+	if !rd.stopped {
+		if err := rd.CheckComplete(); err != nil {
+			return err
+		}
 	}
 	rd.readAt = p.now()
 	rd.pagesDone = true
-	p.logger.Info("letterboxd "+rd.kind.String()+" read", "username", rd.username,
-		"incremental", rd.incremental, "films", len(rd.films), "pages", rd.pages)
+	p.logger.Info("letterboxd "+rd.Kind.String()+" read", "username", rd.username,
+		"incremental", rd.incremental, "films", len(rd.Films), "pages", rd.Pages)
 
-	switch rd.kind {
+	switch rd.Kind {
 	case letterboxd.ListWatchlist:
-		if err := p.watchlists.save(ctx, rd.username, rd.films, rd.firstPageLen, rd.total); err != nil {
+		if err := p.watchlists.save(ctx, rd.username, rd.Films, rd.firstPageLen, rd.Total); err != nil {
 			p.logger.Warn("letterboxd watchlist snapshot not saved; the next read loads every page", "error", err)
 		}
 	case letterboxd.ListRatings:
@@ -309,8 +281,8 @@ func (p *Provider) finalizeListRead(ctx context.Context, rd *listRead) error {
 		if !rd.incremental {
 			next.Full = rd.readAt.Unix()
 		}
-		for i := 0; i < len(rd.films) && i < ratingsHeadSize; i++ {
-			next.Head = append(next.Head, headKey(rd.films[i]))
+		for i := 0; i < len(rd.Films) && i < ratingsHeadSize; i++ {
+			next.Head = append(next.Head, headKey(rd.Films[i]))
 		}
 		raw, _ := json.Marshal(next)
 		rd.nextCursor = string(raw)
@@ -319,18 +291,18 @@ func (p *Provider) finalizeListRead(ctx context.Context, rd *listRead) error {
 		if !rd.incremental {
 			next.Full = rd.readAt.Unix()
 		}
-		if len(rd.films) > 0 && rd.films[0].WatchedOn > next.Newest {
-			next.Newest = rd.films[0].WatchedOn
+		if len(rd.Films) > 0 && rd.Films[0].WatchedOn > next.Newest {
+			next.Newest = rd.Films[0].WatchedOn
 		}
 		raw, _ := json.Marshal(next)
 		rd.nextCursor = string(raw)
-		rd.films, rd.diaryPlayCnts = aggregateDiary(rd.films)
+		rd.Films, rd.diaryPlayCnts = aggregateDiary(rd.Films)
 	}
 	return nil
 }
 
 func (p *Provider) projectRemoteState(rd *listRead, film cachedFilm, poster letterboxd.Poster) (*pluginv1.WatchSyncRemoteState, bool) {
-	switch rd.kind {
+	switch rd.Kind {
 	case letterboxd.ListWatchlist:
 		state := filmState(film)
 		state.Watchlist = &pluginv1.WatchSyncRemoteListState{}
@@ -372,7 +344,7 @@ func (p *Provider) popRead(token, username string, kind letterboxd.ListKind) (*l
 	defer p.readsMu.Unlock()
 	p.gcReadsLocked()
 	rd, ok := p.reads[token]
-	if !ok || !strings.EqualFold(rd.username, username) || rd.kind != kind {
+	if !ok || !strings.EqualFold(rd.username, username) || rd.Kind != kind {
 		return nil, false
 	}
 	delete(p.reads, token)

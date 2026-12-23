@@ -284,7 +284,7 @@ func parseDiaryPage(body []byte) (ListPage, error) {
 // ratedClass reads the rating from a class list such as
 // "rating -micro -darker rated-7".
 func ratedClass(classAttr string) (int, bool) {
-	for _, c := range strings.Fields(classAttr) {
+	for c := range strings.FieldsSeq(classAttr) {
 		if m := ratedPattern.FindStringSubmatch(c); m != nil {
 			n, err := strconv.Atoi(m[1])
 			return n, err == nil
@@ -479,7 +479,7 @@ func attr(attrs []html.Attribute, key string) string {
 }
 
 func hasClass(classAttr, class string) bool {
-	for _, c := range strings.Fields(classAttr) {
+	for c := range strings.FieldsSeq(classAttr) {
 		if c == class {
 			return true
 		}

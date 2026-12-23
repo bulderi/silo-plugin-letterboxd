@@ -19,9 +19,8 @@ func (p *Provider) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApply
 	defer p.films.flush(ctx)
 
 	batch := &writeBatch{
-		p:        p,
-		username: sess.username,
-		client:   sess.client,
+		p:       p,
+		session: sess,
 		// A host without connection settings sends none, which is the default: off.
 		logPlays: req.GetContext().GetConnectionSettings()[SettingLogPlays] == "true",
 	}
@@ -60,14 +59,16 @@ func (p *Provider) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApply
 			return &pluginv1.WatchSyncApplyEventsResponse{Fault: batchFault, UpdatedCredentials: sess.updated()}, nil
 		}
 	}
+	if paused == nil && !batch.refused {
+		p.keep(sess)
+	}
 	return &pluginv1.WatchSyncApplyEventsResponse{Results: results, UpdatedCredentials: sess.updated()}, nil
 }
 
 // writeBatch holds per-RPC state across events in one ApplyEvents call.
 type writeBatch struct {
+	*session
 	p        *Provider
-	username string
-	client   *letterboxd.Client
 	logPlays bool
 	// wroteOK records that at least one write succeeded with this session, so
 	// an individual film refusal needs no extra SessionCanWrite probe.
@@ -82,8 +83,13 @@ type writeBatch struct {
 
 // write sends one write for a film. A refusal can be about this film or a dead
 // cookie; ApplyEvents probes the session afterwards when no write succeeded.
+// It can also be about the CSRF cookie a reused client got in an earlier call,
+// so the write is then sent once more with a new client. fn must use b.client.
 func (b *writeBatch) write(slug string, fn func() error) error {
 	err := fn()
+	if b.reused && errors.Is(err, letterboxd.ErrSignedOut) && b.p.connect(b.session, b.client.Session()) == nil {
+		err = fn()
+	}
 	if err == nil {
 		b.wroteOK = true
 		return nil
@@ -108,6 +114,12 @@ func (b *writeBatch) noteRefused(slug string) error {
 func (b *writeBatch) verifyWritable(ctx context.Context) *pluginv1.WatchSyncFault {
 	if !b.refused || b.wroteOK {
 		return nil
+	}
+	if b.reused {
+		if err := b.p.connect(b.session, b.client.Session()); err != nil {
+			b.p.logger.Warn("letterboxd cookie check failed", "error", err)
+			return nil
+		}
 	}
 	alive, err := b.client.SessionCanWrite(ctx, b.refusedSlug)
 	if err != nil {

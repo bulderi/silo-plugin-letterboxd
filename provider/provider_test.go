@@ -368,29 +368,63 @@ func TestCookieConnectionReadsAndWrites(t *testing.T) {
 	}
 }
 
-// A cookie connection cannot sign in again to replace a stale CSRF token, so
-// each call loads a fresh one, and doing so is no reason to rewrite the
-// stored credentials.
-func TestCookieConnectionLoadsAFreshCSRFForEachCall(t *testing.T) {
+// Calls share a connection and CSRF cookie, which is no reason to rewrite the
+// stored credentials. When the site no longer takes that cookie, the write is
+// sent again with a new one, once.
+func TestCallsShareAClient(t *testing.T) {
 	h := newHarness(t)
 	h.connectCookie()
-	for i, film := range []string{"aA1", "bB2"} {
-		resp := h.apply(movieEvent(film, opAdd, "letterboxd:"+film, nil))
-		if resp.GetFault() != nil || resp.GetResults()[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+	h.site.SetWatchlist("cC3")
+	if _, _, fault := h.listAll(); fault != nil {
+		t.Fatal(fault)
+	}
+	conns, requests := h.site.Connections(), len(h.site.Requests())
+	add := func(lid string, want ...string) {
+		t.Helper()
+		resp := h.apply(movieEvent(lid, opAdd, "letterboxd:"+lid, nil))
+		if resp.GetFault() != nil || resp.GetResults()[0].GetStatus() != statusApplied {
 			t.Fatalf("resp = %v", resp)
 		}
 		if resp.GetUpdatedCredentials() != nil {
-			t.Fatalf("call %d rewrote unchanged credentials: %v", i, resp.GetUpdatedCredentials())
+			t.Fatalf("rewrote unchanged credentials: %v", resp.GetUpdatedCredentials())
 		}
-		frontPages := 0
-		for _, request := range h.site.Requests() {
-			if request == "GET /" {
-				frontPages++
-			}
+		if got := h.site.Requests()[requests:]; !slices.Equal(got, want) {
+			t.Fatalf("requests = %q, want %q", got, want)
 		}
-		if frontPages != i+1 {
-			t.Fatalf("after call %d: %d front page loads, want one per call", i, frontPages)
+		requests += len(want)
+	}
+	add("aA1", "PATCH /api/v0/me/watchlist/aA1")
+	add("bB2", "PATCH /api/v0/me/watchlist/bB2")
+	if n := h.site.Connections() - conns; n != 0 {
+		t.Fatalf("opened %d more connections, want 0", n)
+	}
+
+	stale := true
+	h.site.Intercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodPatch || !stale {
+			return false
 		}
+		stale = false
+		h.site.WriteForbidden(w)
+		return true
+	})
+	add("dD4", "PATCH /api/v0/me/watchlist/dD4", "GET /", "PATCH /api/v0/me/watchlist/dD4")
+}
+
+// A write the site refuses is not sent again and again, and only a new CSRF
+// cookie may prove that the member's cookie is dead.
+func TestReusedClientFindsDeadCookie(t *testing.T) {
+	h := newHarness(t)
+	h.connectCookie()
+	h.listAll()
+	h.site.ExpireSessions()
+	before := len(h.site.Requests())
+	resp := h.apply(movieEvent("add", opAdd, "letterboxd:aA1", nil))
+	if resp.GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
+		t.Fatalf("resp = %v, want the cookie refused", resp)
+	}
+	if got := h.site.Requests()[before:]; len(got) != 4 {
+		t.Fatalf("requests = %q, want the write, a CSRF page, the write, and one check", got)
 	}
 }
 

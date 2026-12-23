@@ -180,6 +180,7 @@ func (p *Provider) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncL
 		}
 		resp.NextPageToken = token
 	}
+	p.keep(sess)
 	return resp, nil
 }
 
@@ -359,8 +360,8 @@ func (p *Provider) projectRemoteState(rd *listRead, film cachedFilm, poster lett
 // use, and leaked in-use locks structurally impossible, and refuses another
 // account's or kind's guess without evicting the owner's read.
 func (p *Provider) popRead(token, username string, kind letterboxd.ListKind) (*listRead, bool) {
-	p.readsMu.Lock()
-	defer p.readsMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.gcReadsLocked()
 	rd, ok := p.reads[token]
 	if !ok || !strings.EqualFold(rd.username, username) || rd.Kind != kind {
@@ -378,8 +379,8 @@ func (p *Provider) parkRead(rd *listRead) (string, error) {
 		return "", err
 	}
 	token := hex.EncodeToString(raw[:])
-	p.readsMu.Lock()
-	defer p.readsMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.gcReadsLocked()
 	rd.touched = p.now()
 	p.reads[token] = rd

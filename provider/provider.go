@@ -46,6 +46,8 @@ const (
 	deadlineHeadroom = 30 * time.Second
 	// readTTL is how long an idle multi-page read stays resumable.
 	readTTL = 30 * time.Minute
+	// sessionTTL is how long calls may share a client and its CSRF cookie.
+	sessionTTL = 30 * time.Minute
 )
 
 var (
@@ -110,8 +112,11 @@ type Provider struct {
 	watchlists watchlistCache
 	accounts   *accountStore
 
-	readsMu sync.Mutex
-	reads   map[string]*listRead
+	mu    sync.Mutex
+	reads map[string]*listRead
+	// idle holds each account's session between calls, by username. Reusing one
+	// saves the next call a TLS handshake and loading a page for a CSRF cookie.
+	idle map[string]*session
 }
 
 // New creates a Provider.
@@ -147,6 +152,7 @@ func New(opts Options) *Provider {
 		watchlists: watchlistCache{store: opts.Store, now: now},
 		accounts:   newAccountStore(opts.Store, now),
 		reads:      map[string]*listRead{},
+		idle:       map[string]*session{},
 	}
 }
 
@@ -160,6 +166,9 @@ func (p *Provider) Configure(_ context.Context, entries []*pluginv1.ConfigEntry)
 		}
 	}
 	p.solver.Store(nil)
+	p.mu.Lock()
+	clear(p.idle) // their clients have the old setting
+	p.mu.Unlock()
 	if raw == "" {
 		return nil
 	}
@@ -247,11 +256,14 @@ func (p *Provider) GetAccount(_ context.Context, req *pluginv1.WatchSyncGetAccou
 	return &pluginv1.WatchSyncGetAccountResponse{Account: accountProto(creds.username)}, nil
 }
 
-// session is one RPC's signed-in client for a connection.
+// session is a connection's signed-in client. One call uses it at a time.
 type session struct {
 	username string
 	client   *letterboxd.Client
+	created  time.Time
 	original letterboxd.Session
+	// reused is whether an earlier call already used the client.
+	reused bool
 }
 
 func (p *Provider) openSession(authCtx *pluginv1.WatchSyncAuthenticatedContext) (*session, *pluginv1.WatchSyncFault) {
@@ -259,12 +271,38 @@ func (p *Provider) openSession(authCtx *pluginv1.WatchSyncAuthenticatedContext) 
 	if !ok {
 		return nil, reconnectFault()
 	}
-	client, err := p.newClient()
-	if err != nil {
+	p.mu.Lock()
+	sess, ok := p.idle[creds.username]
+	delete(p.idle, creds.username)
+	p.mu.Unlock()
+	if ok && sess.client.Session() == creds.session && p.now().Sub(sess.created) < sessionTTL {
+		sess.original, sess.reused = creds.session, true
+		return sess, nil
+	}
+	sess = &session{username: creds.username, original: creds.session}
+	if err := p.connect(sess, creds.session); err != nil {
 		return nil, faultFor(err)
 	}
-	client.SetSession(creds.session)
-	return &session{username: creds.username, client: client, original: creds.session}, nil
+	return sess, nil
+}
+
+// connect gives sess a new client with these cookies.
+func (p *Provider) connect(sess *session, cookies letterboxd.Session) error {
+	client, err := p.newClient()
+	if err != nil {
+		return err
+	}
+	client.SetSession(cookies)
+	sess.client, sess.created, sess.reused = client, p.now(), false
+	return nil
+}
+
+// keep saves the session for the account's next call. Only a call the site
+// answered normally does, so one that failed is followed by a clean start.
+func (p *Provider) keep(sess *session) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.idle[sess.username] = sess
 }
 
 // updated returns the credentials to persist when the site rotated the

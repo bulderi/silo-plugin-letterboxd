@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "bulderi.letterboxd",
-        "version": "1.0.2",
+        "version": "1.0.3",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -37,7 +37,7 @@
               {
                 "key": "account",
                 "title": "Connect to Letterboxd",
-                "description": "Letterboxd blocks sign-ins from servers, so the plugin uses a cookie from your browser. Sign in at letterboxd.com, copy the value of the letterboxd.user cookie, and paste it in the box labeled API key below. Enter your username here, not your email. Silo stores both encrypted. When Letterboxd stops accepting the cookie, connect again with a new one. The watchlist, ratings, and diary sync; the other options on this page have no effect for Letterboxd.",
+                "description": "Letterboxd blocks sign-ins from servers, so the plugin uses a cookie from your browser. Sign in at letterboxd.com, copy the value of the letterboxd.user cookie, and paste it in the box labeled API key below. Enter your username here, not your email. Silo stores the cookie encrypted. When Letterboxd stops accepting the cookie, connect again with a new one. The watchlist, ratings, and diary sync; the other options on this page have no effect for Letterboxd.",
                 "json_schema": "{\"type\":\"object\",\"required\":[\"username\"],\"properties\":{\"username\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":254}},\"additionalProperties\":false}",
                 "required": true,
                 "admin_form": {
@@ -113,7 +113,7 @@
           "display_name": "Letterboxd Watch Provider",
           "summary": "Sync a Silo profile's watchlist, ratings, and diary with Letterboxd, movies only.",
           "description_markdown": "Imports the Letterboxd watchlist into Silo in Letterboxd's order, sends watchlist adds and removals made in Silo back to Letterboxd, syncs movie ratings both ways, imports diary entries as plays, logs plays finished in Silo in the diary, and leaves series alone. Letterboxd has no public API for this, so the plugin uses the website the way a signed-in browser does.",
-          "setup_markdown": "Each Silo profile connects with its own Letterboxd account. Sign in at letterboxd.com in a browser and copy the value of the `letterboxd.user` cookie. Your username goes in the connection's username field and the cookie value in the field Silo labels API key. Silo stores both encrypted. The cookie gives full access to the account, so treat it like a password. When Letterboxd stops accepting it, connect again with a new one. If Letterboxd keeps blocking your server with a Cloudflare check, set a FlareSolverr service in the plugin's settings.\n\nTurn on **Sync watchlist removals** so a film removed on one side is removed on the other. Ratings sync both ways in half stars. A rating made in Silo reaches Letterboxd once the profile has finished the film, because rating a film on Letterboxd also marks it watched.\n\nDiary entries come into Silo as plays. Turn on **Log plays in the Letterboxd diary** to have movies finished in Silo logged in the diary, dated in the Silo server's time zone, with the rating you give them in Silo within a week; plays from more than a day before you turn it on are not logged, so it does not add your whole history to the diary.\n\nThe first sync looks up every watchlisted and rated film once, at about 1.5 seconds per film; later syncs take seconds.",
+          "setup_markdown": "Each Silo profile connects with its own Letterboxd account. Sign in at letterboxd.com in a browser and copy the value of the `letterboxd.user` cookie. Your username goes in the connection's username field and the cookie value in the field Silo labels API key. Silo stores the cookie encrypted. It gives full access to the account, so treat it like a password. When Letterboxd stops accepting it, connect again with a new one. If Letterboxd keeps blocking your server with a Cloudflare check, set a FlareSolverr service in the plugin's settings.\n\nTurn on **Sync watchlist removals** so a film removed on one side is removed on the other. Ratings sync both ways in half stars. A rating made in Silo reaches Letterboxd once the profile has finished the film, because rating a film on Letterboxd also marks it watched.\n\nDiary entries come into Silo as plays. Turn on **Log plays in the Letterboxd diary** to have movies finished in Silo logged in the diary, dated in the Silo server's time zone, with the rating you give them in Silo within a week; plays from more than a day before you turn it on are not logged, so it does not add your whole history to the diary.\n\nThe first sync looks up every watchlisted and rated film once, at about 1.5 seconds per film; later syncs take seconds.",
           "homepage_url": "https://letterboxd.com",
           "source_url": "https://github.com/bulderi/silo-plugin-letterboxd",
           "support_url": "https://github.com/bulderi/silo-plugin-letterboxd/issues",
@@ -124,28 +124,28 @@
         }
       },
       "repo_url": "https://github.com/bulderi/silo-plugin-letterboxd",
-      "checksums_url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.2/checksums.txt",
-      "bundle_url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.2/plugin.sigstore.json",
+      "checksums_url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.3/checksums.txt",
+      "bundle_url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.3/plugin.sigstore.json",
       "binaries": {
         "darwin/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.2/plugin-darwin-arm64",
-          "checksum": "2be79b8e6aef47661684b7c086c9f3b23f0ac426cd25391903e0e8564db677a4"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.3/plugin-darwin-arm64",
+          "checksum": "9a3bc5e9ce95411065581094d67f49deb6ccc1eeb297acc252ee1622fa30458c"
         },
         "freebsd/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.2/plugin-freebsd-amd64",
-          "checksum": "3d9389d40ab0e86ccbe0014b0fe2b7caafa566ab804ce677730d320f875c93e7"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.3/plugin-freebsd-amd64",
+          "checksum": "6062ca4a22c02550dcd3f4b18c0c5cfd4443293085ddc0d5c7f69779be1d8ec9"
         },
         "freebsd/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.2/plugin-freebsd-arm64",
-          "checksum": "22d73511105bec35013f7c63e26477db70fedabc0cfaa9e03be840256ddb6cfe"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.3/plugin-freebsd-arm64",
+          "checksum": "49f246f2450a4ca353e989f03f2a4fb23195d8957cd4bd3934b3aabb93daef2d"
         },
         "linux/amd64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.2/plugin-linux-amd64",
-          "checksum": "abd54dfa26ea1f6d42b8ce196e4727b66b1ab7494f8c9d309c03b197d0618461"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.3/plugin-linux-amd64",
+          "checksum": "6a58a07a61e7d6ef947ba3c3eb9924f359a63e6076a55b48d6737a76d492181f"
         },
         "linux/arm64": {
-          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.2/plugin-linux-arm64",
-          "checksum": "c63e45d20717b373b65f9c5c1a537c8f74d28d7b37d48b27ec2803f2de70c0bc"
+          "url": "https://github.com/bulderi/silo-plugin-letterboxd/releases/download/v1.0.3/plugin-linux-arm64",
+          "checksum": "cfb5b95710635ae3b66fcbb7c3638df52d3327bf8737d6084601096938682afe"
         }
       }
     }

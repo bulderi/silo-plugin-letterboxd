@@ -3,6 +3,19 @@
 Notable changes to the Letterboxd watch-provider plugin. Versions follow
 `version` in `manifest.json`; each release is tagged `v<version>`.
 
+## Unreleased
+
+- Watchlists of more than about 2,900 films no longer load every page on every
+  sync. The saved copy of such a list was too large for Silo to store.
+- A change to the watchlist no longer reads the whole list again: the read
+  stops once the newest pages and the last full read account for every film.
+  The daily full read stays.
+- Calls for an account share one connection and CSRF cookie, which saves a page
+  load for each batch of changes sent to Letterboxd.
+- Saved film lookups that expire together are refreshed 20 per read instead of
+  all in one sync.
+- Simplified the film cache, account state, and list paging.
+
 ## 1.0.1 — 2026-12-13
 
 - Validated IMDb film-page links with `url.Parse` host and subdomain-label

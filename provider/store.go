@@ -387,10 +387,8 @@ func (c *filmCatalog) byExternal(namespace, id string) (cachedFilm, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, film := range c.byLID {
-		match := false
-		if namespace == "imdb" {
-			match = film.IMDbID == id
-		} else {
+		match := film.IMDbID == id
+		if namespace == "tmdb" {
 			match = film.TMDBID == id && film.TMDBType == "movie"
 		}
 		if match && film.fresh(now) {

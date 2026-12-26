@@ -140,7 +140,7 @@ func TestLargeWatchlistSnapshotFitsTheStore(t *testing.T) {
 	if _, _, fault := h.listAll(); fault != nil {
 		t.Fatal(fault)
 	}
-	h.restart(h.store.values)
+	h.p = provider.New(provider.Options{BaseURL: h.site.URL, Store: h.store})
 	before := h.watchlistPagesRead()
 	items, _, fault := h.listAll()
 	if fault != nil || len(items) != len(lids) {

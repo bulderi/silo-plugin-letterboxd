@@ -54,6 +54,7 @@ func newGRPCClient(t *testing.T, site *fakesite.Site) pluginv1.WatchSyncProvider
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
+	// Changing the plugin ID would orphan every existing connection.
 	runtimeClient := pluginv1.NewRuntimeClient(conn)
 	got, err := runtimeClient.GetManifest(context.Background(), &pluginv1.GetManifestRequest{})
 	if err != nil || got.GetManifest().GetPluginId() != "bulderi.letterboxd" {

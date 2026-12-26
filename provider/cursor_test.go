@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+
 	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
 	"github.com/bulderi/silo-plugin-letterboxd/provider"
 )
@@ -120,7 +122,13 @@ func TestUnreadableCursorMeansFullRead(t *testing.T) {
 	h := newHarness(t)
 	h.site.SetRatings(fakesite.Rating{LID: "aA1", Rating: 7}, fakesite.Rating{LID: "bB2", Rating: 8})
 	h.connectCookie()
-	for _, cursor := range []string{"not json", `{"v":2,"full":1,"head":["aA1:7"]}`, `{"v":1,"full":0}`, `{"v":1,"full":1999999999,"newest":"2026-11-01"}`} {
+	now := time.Now().Unix()
+	for _, cursor := range []string{
+		"not json",
+		fmt.Sprintf(`{"v":2,"user":"samplemember","full":%d,"head":["aA1:7"]}`, now),
+		`{"v":1,"user":"samplemember","full":0,"head":["aA1:7"]}`,
+		fmt.Sprintf(`{"v":1,"user":"samplemember","full":%d,"newest":"2026-11-01"}`, now),
+	} {
 		r := h.listCursor(kindRating, cursor)
 		if r.fault != nil || !r.complete || len(r.items) != 2 {
 			t.Errorf("cursor %q: %d items, complete %v, fault %v", cursor, len(r.items), r.complete, r.fault)
@@ -204,5 +212,37 @@ func TestRatingsMissingFilmPageSkippedOnlyInShortReads(t *testing.T) {
 	clock.Add(24 * time.Hour)
 	if daily := h.listCursor(kindRating, short.cursor); daily.fault == nil || len(daily.items) != 0 {
 		t.Fatalf("full read: %d items, fault %v; want a fault", len(daily.items), daily.fault)
+	}
+}
+
+// Silo keeps the cursors when a profile connects another Letterboxd account.
+// The other account's list is then read whole, and so is one whose cursor
+// comes from a version that did not name the account.
+func TestCursorOfAnotherAccountMeansFullRead(t *testing.T) {
+	h := newDiaryHarness(t)
+	lids := manyFilms(h, 9)
+	var ratings []fakesite.Rating
+	var entries []fakesite.DiaryEntry
+	for i, lid := range lids {
+		ratings = append(ratings, fakesite.Rating{LID: lid, Rating: 6})
+		entries = append(entries, fakesite.DiaryEntry{LID: lid, Date: diaryNow.AddDate(0, 0, -10*i).Format("2006-01-02")})
+	}
+	h.site.SetRatings(ratings...)
+	h.site.SetDiary(entries...)
+	h.site.SetPageSize(2)
+	h.connectCookie()
+	for _, kind := range []pluginv1.WatchSyncRemoteStateKind{kindRating, kindWatched} {
+		own := h.listCursor(kind, "").cursor
+		if r := h.listCursor(kind, own); r.fault != nil || len(r.items) >= len(lids) {
+			t.Fatalf("%v: own cursor read %d items, fault %v; want a short read", kind, len(r.items), r.fault)
+		}
+		for name, cursor := range map[string]string{
+			"another account": strings.Replace(own, `"samplemember"`, `"someoneelse"`, 1),
+			"no account":      strings.Replace(own, `"user":"samplemember",`, "", 1),
+		} {
+			if r := h.listCursor(kind, cursor); r.fault != nil || len(r.items) != len(lids) {
+				t.Errorf("%v, %s: %d items, fault %v; want all %d", kind, name, len(r.items), r.fault, len(lids))
+			}
+		}
 	}
 }

@@ -73,9 +73,6 @@ var (
 	// a ratings page's heading. The heading names a guest's view of the
 	// member, so it reads the same for the member signed in.
 	ratedCountPattern = regexp.MustCompile(`\bwatched\s+([\d,]+)\s+films?\b`)
-	// quotedValue also takes a string that redactPersonBlock's limit cut off.
-	quotedValue   = regexp.MustCompile(`"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)`)
-	tokenLikeWord = regexp.MustCompile(`\b[A-Za-z0-9_\-]{24,}\b`)
 )
 
 // ErrUnexpectedPage means a page did not have the structure the parser
@@ -93,6 +90,11 @@ func ValidLID(s string) bool { return len(s) <= 16 && lidPattern.MatchString(s) 
 // guest template to everyone and fills in the member with JavaScript, so it
 // reads `loggedIn: false` even for a signed-in session.
 func isSitePage(body []byte) bool { return personPattern.Match(body) }
+
+// isNotFoundPage reports whether body is the site's own 404 page.
+func isNotFoundPage(body []byte) bool {
+	return bytes.Contains(body, []byte("<title>Letterboxd - Not Found</title>"))
+}
 
 // TitleYear splits a display name such as "Parasite (2019)".
 func TitleYear(name string) (string, int) {
@@ -407,14 +409,13 @@ func validSlug(s string) bool {
 }
 
 // imdbIDFromURL extracts an IMDb title ID (e.g. "tt5550001") from an http(s)
-// imdb.com link, rejecting lookalike or malformed hosts such as evilimdb.com,
-// .imdb.com, or a..imdb.com.
+// imdb.com link, rejecting lookalike hosts such as evilimdb.com.
 func imdbIDFromURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" {
 		return ""
 	}
-	if !isIMDbHost(strings.ToLower(u.Hostname())) {
+	if host := strings.ToLower(u.Hostname()); host != "imdb.com" && !strings.HasSuffix(host, ".imdb.com") {
 		return ""
 	}
 	m := imdbTitlePattern.FindStringSubmatch(u.Path)
@@ -422,35 +423,6 @@ func imdbIDFromURL(raw string) string {
 		return ""
 	}
 	return m[1]
-}
-
-func isIMDbHost(host string) bool {
-	if host == "imdb.com" {
-		return true
-	}
-	sub, ok := strings.CutSuffix(host, ".imdb.com")
-	if !ok || sub == "" {
-		return false
-	}
-	for label := range strings.SplitSeq(sub, ".") {
-		if !validDNSLabel(label) {
-			return false
-		}
-	}
-	return true
-}
-
-func validDNSLabel(label string) bool {
-	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-		return false
-	}
-	for i := range len(label) {
-		c := label[i]
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
-			return false
-		}
-	}
-	return true
 }
 
 // settingsUsername is the value of the settings page's username field, or ""
@@ -490,29 +462,4 @@ func hasClass(classAttr, class string) bool {
 		}
 	}
 	return false
-}
-
-// redactPersonBlock extracts the inline `person = { ... };` script (up to 3000
-// bytes) and redacts every quoted string and long token-like word except
-// username.
-func redactPersonBlock(body []byte, username string) string {
-	start := bytes.Index(body, []byte("person = {"))
-	if start < 0 {
-		return ""
-	}
-	rest := body[start:]
-	if len(rest) > 3000 {
-		rest = rest[:3000]
-	}
-	if end := bytes.Index(rest, []byte("};")); end >= 0 {
-		rest = rest[:end+2]
-	}
-	redacted := quotedValue.ReplaceAllFunc(rest, func(v []byte) []byte {
-		if username != "" && (strings.EqualFold(string(v), `"`+username+`"`) || strings.EqualFold(string(v), `'`+username+`'`)) {
-			return v
-		}
-		return []byte(`"…"`)
-	})
-	redacted = tokenLikeWord.ReplaceAll(redacted, []byte("…"))
-	return string(redacted)
 }

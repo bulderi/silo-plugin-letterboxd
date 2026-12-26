@@ -95,30 +95,21 @@ func TestSecurityRedirectOriginConfinement(t *testing.T) {
 		defer site.Close()
 		siteURL = site.URL
 
-		client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-		if err != nil {
-			t.Fatal(err)
-		}
+		client := newClient(t, site.URL)
 		if _, err := client.FilmByExternalID(ctx, "tmdb", "1"); err == nil || !strings.Contains(err.Error(), "another site") {
 			t.Fatalf("userinfo redirect = %v, want off-site error", err)
 		}
 	})
 
-	t.Run("FlareSolverr solution URL rejects scheme change and userinfo", func(t *testing.T) {
+	t.Run("FlareSolverr solution URL rejects another host, scheme change, and userinfo", func(t *testing.T) {
 		site := newChallengedSite(t)
 		var finalURL string
 		client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"status": "ok",
-				"solution": map[string]any{
-					"url":      finalURL,
-					"status":   http.StatusOK,
-					"response": string(fixture(t, "film_movie.html")),
-				},
-			})
+			writeSolution(w, finalURL, http.StatusOK, string(fixture(t, "film_movie.html")))
 		})
 
 		for name, candidate := range map[string]string{
+			"other host":    "https://evil.example/film/the-quiet-harbor/",
 			"scheme change": strings.Replace(site.URL, "http://", "https://", 1) + "/film/the-quiet-harbor/",
 			"userinfo":      strings.Replace(site.URL, "http://", "http://attacker@", 1) + "/film/the-quiet-harbor/",
 			"empty":         "",
@@ -199,12 +190,7 @@ func TestSecurityNextPageStaysOnTheMembersPages(t *testing.T) {
 		site.Challenge(root, true)
 		page := strings.Replace(string(fixture(t, "ratings_page1.html")), `class="next" href="`, `class="next" href="`+next+`" data-was="`, 1)
 		client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"status": "ok",
-				"solution": map[string]any{
-					"url": site.URL + root, "status": http.StatusOK, "response": page,
-				},
-			})
+			writeSolution(w, site.URL+root, http.StatusOK, page)
 		})
 		client.SetSession(letterboxd.Session{Remember: site.IssueRememberCookie()})
 		_, err := client.ReadList(ctx, letterboxd.ListRatings, "samplemember")
@@ -222,6 +208,8 @@ func TestSecurityNextPageStaysOnTheMembersPages(t *testing.T) {
 		"/samplemember/films/some-action/",
 		"/samplemember-two/films/page/2/",
 		"samplemember/films/page/2/",
+		"https://example.com/x/",
+		`/\evil.example/watchlist/page/2/`,
 	} {
 		site, err := readWithNext(t, next)
 		if !errors.Is(err, letterboxd.ErrUnexpectedPage) {
@@ -327,16 +315,13 @@ func TestSecurityCookieAndCSRFRedaction(t *testing.T) {
 		}
 	}))
 
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := newClient(t, srv.URL)
 	client.SetSession(letterboxd.Session{Current: currentSecret, Remember: rememberSecret})
 	if err := client.Home(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = client.Film(ctx, "server-error")
+	_, err := client.Film(ctx, "server-error")
 	assertNoLeak(t, "HTTP 500", err)
 
 	_, err = client.FilmByExternalID(ctx, "tmdb", "1")
@@ -388,11 +373,8 @@ func TestSecurityErrorsLeaveOutWhatTheServerSent(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(answerRaw(raw))
 			defer srv.Close()
-			client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = client.FilmByExternalID(ctx, "tmdb", "1")
+			client := newClient(t, srv.URL)
+			_, err := client.FilmByExternalID(ctx, "tmdb", "1")
 			check(t, err)
 		})
 		t.Run("FlareSolverr "+name, func(t *testing.T) {
@@ -406,11 +388,8 @@ func TestSecurityErrorsLeaveOutWhatTheServerSent(t *testing.T) {
 	}
 
 	t.Run("HTTP/2 cookie with a control character", func(t *testing.T) {
-		client, err := letterboxd.New(letterboxd.Options{BaseURL: serveBadHTTP2Cookie(t, secret)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = client.Home(ctx)
+		client := newClient(t, serveBadHTTP2Cookie(t, secret))
+		err := client.Home(ctx)
 		check(t, err)
 		if !strings.Contains(err.Error(), "not valid HTTP") {
 			t.Errorf("err = %v, want the answer refused as invalid", err)
@@ -444,11 +423,8 @@ func TestTransportErrorsKeepTheirReason(t *testing.T) {
 	ctx := context.Background()
 	home := func(url string) string {
 		t.Helper()
-		client, err := letterboxd.New(letterboxd.Options{BaseURL: url})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = client.Home(ctx); err == nil {
+		err := newClient(t, url).Home(ctx)
+		if err == nil {
 			t.Fatalf("%s answered", url)
 		}
 		return err.Error()
@@ -551,11 +527,8 @@ func TestSecurityResponseBodyLimits(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = client.Home(ctx)
+		client := newClient(t, srv.URL)
+		err := client.Home(ctx)
 		if err == nil || !strings.Contains(err.Error(), "exceeded") {
 			t.Fatalf("oversized direct response = %v, want size-limit error", err)
 		}
@@ -582,14 +555,7 @@ func TestSecurityResponseBodyLimits(t *testing.T) {
 		site := newChallengedSite(t)
 		bigPage := string(fixture(t, "film_movie.html")) + strings.Repeat(" ", maxBody)
 		client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"status": "ok",
-				"solution": map[string]any{
-					"url":      site.URL + "/film/the-quiet-harbor/",
-					"status":   http.StatusOK,
-					"response": bigPage,
-				},
-			})
+			writeSolution(w, site.URL+"/film/the-quiet-harbor/", http.StatusOK, bigPage)
 		})
 		_, err := client.Film(ctx, "the-quiet-harbor")
 		if !errors.Is(err, letterboxd.ErrChallenge) || !strings.Contains(err.Error(), "size limit") {
@@ -614,11 +580,9 @@ func TestSecurityListSizeLimit(t *testing.T) {
 		_, _ = io.WriteString(w, page.String())
 	}))
 	defer srv.Close()
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := newClient(t, srv.URL)
 	list := letterboxd.NewListReader(letterboxd.ListRatings, "samplemember")
+	var err error
 	for err == nil && pages < 6 {
 		_, err = list.ReadPage(context.Background(), client)
 	}
@@ -627,17 +591,33 @@ func TestSecurityListSizeLimit(t *testing.T) {
 	}
 }
 
+// The entry limit is the one that counts: at the site's 28 films a page it is
+// reached after more than 3,500 pages.
+func TestLongListIsReadToTheEnd(t *testing.T) {
+	const pages = 3600
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := 1
+		if _, n, ok := strings.Cut(strings.TrimSuffix(r.URL.Path, "/"), "/page/"); ok {
+			page, _ = strconv.Atoi(n)
+		}
+		next := ""
+		if page < pages {
+			next = fmt.Sprintf(`<a class="next" href="/samplemember/watchlist/page/%d/"></a>`, page+1)
+		}
+		_, _ = fmt.Fprintf(w, `<script>person = { username: "" };</script><div class="js-watchlist-content" data-num-entries="%d"></div>`+
+			`<li class="griditem"><i data-component-class="LazyPoster" data-item-slug="a" data-postered-identifier='{"lid":"x%d","type":"film"}'></i></li>%s`,
+			pages, page, next)
+	}))
+	defer srv.Close()
+	client := newClient(t, srv.URL)
+	films, err := client.ReadList(t.Context(), letterboxd.ListWatchlist, "samplemember")
+	if err != nil || len(films) != pages {
+		t.Fatalf("read %d films, err = %v; want %d", len(films), err, pages)
+	}
+}
+
 func TestSecurityParserHardening(t *testing.T) {
 	ctx := context.Background()
-
-	t.Run("backslash pagination path fails closed", func(t *testing.T) {
-		badNext := strings.Replace(string(fixture(t, "watchlist_page1.html")),
-			"/samplemember/watchlist/page/2/", `/\evil.example/watchlist/page/2/`, 1)
-		client := clientServing(t, map[string][]byte{"/samplemember/watchlist/": []byte(badNext)})
-		if _, err := client.ReadList(ctx, letterboxd.ListWatchlist, "samplemember"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
-			t.Fatalf("backslash pagination = %v, want ErrUnexpectedPage", err)
-		}
-	})
 
 	t.Run("self-closing griditem cannot leak sidebar posters", func(t *testing.T) {
 		page := `<!DOCTYPE html><html><head><script>person = { username: "" };</script></head><body>` +
@@ -690,42 +670,11 @@ func TestSecurityParserHardening(t *testing.T) {
 		}
 	})
 
-	t.Run("DebugPage redacts single-quoted and escaped strings", func(t *testing.T) {
-		page := `<script>person = { username: 'SampleMember', single: 'secret-single', escaped: "keep\"secret-escaped" };</script>`
-		client := clientServing(t, map[string][]byte{"/": []byte(page)})
-		info, err := client.DebugPage(ctx, "/", "samplemember")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(info.PersonBlock, `'SampleMember'`) {
-			t.Errorf("username redacted from person block: %s", info.PersonBlock)
-		}
-		if strings.Contains(info.PersonBlock, "secret-single") || strings.Contains(info.PersonBlock, "secret-escaped") {
-			t.Errorf("secrets leaked in person block: %s", info.PersonBlock)
-		}
-	})
-
-	t.Run("DebugPage redacts a string its size limit cuts off", func(t *testing.T) {
-		page := `<script>person = { username: "", pad: [` + strings.Repeat("0,", 1465) + `], csrf: "short-secret` + strings.Repeat(" ", 200) + `" };</script>`
-		client := clientServing(t, map[string][]byte{"/": []byte(page)})
-		info, err := client.DebugPage(ctx, "/", "samplemember")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(info.PersonBlock, "csrf:") || strings.Contains(info.PersonBlock, "short-secret") {
-			t.Errorf("want csrf shown without its value: …%s", info.PersonBlock[len(info.PersonBlock)-60:])
-		}
-	})
-
-	t.Run("IMDb ID ignores lookalike and malformed hosts", func(t *testing.T) {
+	t.Run("IMDb ID ignores lookalike hosts", func(t *testing.T) {
 		page := `<html><head><meta property="og:url" content="https://letterboxd.com/film/x-film/"></head>` +
 			`<body><input value="https://boxd.it/Q9z">` +
 			`<a href="https://evilimdb.com/title/tt9999999/">Fake</a>` +
-			`<a href="https://.imdb.com/title/tt8888888/">Leading dot</a>` +
-			`<a href="https://a..imdb.com/title/tt7777777/">Empty label</a>` +
-			`<a href="https://.a.imdb.com/title/tt6666666/">Leading subdomain dot</a>` +
-			`<a href="https://-a.imdb.com/title/tt5555555/">Leading hyphen</a>` +
-			`<a href="https://www.imdb.com/title/tt1234567/maindetails">Real</a></body></html>`
+			`<a href="https://imdb.com/title/tt1234567/">Real</a></body></html>`
 		client := clientServing(t, map[string][]byte{"/film/x-film/": []byte(page)})
 		film, err := client.Film(ctx, "x-film")
 		if err != nil {

@@ -32,11 +32,9 @@ const (
 	cacheShardKeyFmt   = "films/%02x"
 	cacheSchemaVersion = 1
 
-	// Watchlist snapshot cache constants.
 	watchlistKeyPrefix = "watchlist/"
 	watchlistFullEvery = 24 * time.Hour
 
-	// Account diary state constants.
 	accountsKey      = "accounts"
 	diaryGrace       = 24 * time.Hour
 	diaryEntryWindow = 7 * 24 * time.Hour
@@ -105,8 +103,6 @@ func gunzipState(raw []byte) ([]byte, error) {
 	}
 	return io.ReadAll(zr)
 }
-
-// --- Film catalog ---
 
 type filmKind int
 
@@ -379,9 +375,8 @@ func (c *filmCatalog) byLIDAny(lid string) (cachedFilm, bool) {
 	return film, ok
 }
 
-// byExternal finds a fresh cached film by TMDB movie ID or IMDb ID by scanning
-// byLID directly, eliminating secondary index maps that could desync on trim or
-// overwrite.
+// byExternal finds a fresh cached film by TMDB movie ID or IMDb ID. It scans
+// byLID, since an index would have to follow every trim and overwrite.
 func (c *filmCatalog) byExternal(namespace, id string) (cachedFilm, bool) {
 	now := c.now()
 	c.mu.Lock()
@@ -480,8 +475,6 @@ func encodeShard(films []cachedFilm) ([]byte, []cachedFilm, error) {
 	}
 }
 
-// --- Watchlist snapshot cache ---
-
 // watchlistSnapshot is an account's watchlist as last known, newest first.
 type watchlistSnapshot struct {
 	// FullAt is when every page was last read.
@@ -571,8 +564,6 @@ func (w watchlistCache) remove(ctx context.Context, username string, lids []stri
 	}
 	return w.save(ctx, username, snap)
 }
-
-// --- Per-account diary state ---
 
 type accountState struct {
 	DiaryStart int64         `json:"s,omitempty"`
@@ -686,6 +677,8 @@ func (s *accountStore) addEntry(ctx context.Context, username string, entry logg
 	return err
 }
 
+// replaceEntry updates an entry that is still tracked. Unlike addEntry it never
+// brings one back: a newer viewing may have taken its place meanwhile.
 func (s *accountStore) replaceEntry(ctx context.Context, username string, entry loggedEntry) error {
 	_, err := s.update(ctx, username, func(st *accountState) {
 		for i := range st.Entries {

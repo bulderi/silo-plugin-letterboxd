@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,7 +28,8 @@ const (
 
 	// Cursor constants for ratings and diary incremental reads. Silo saves the
 	// cursor only after taking every item of a read and treats it as a hint: a
-	// missing or unreadable cursor means a full read.
+	// missing or unreadable cursor means a full read. So does another account's,
+	// since Silo keeps the cursor when a profile connects a new one.
 	cursorVersion     = 1
 	ratingsHeadSize   = 20
 	fullRatingsEvery  = 24 * time.Hour
@@ -39,12 +39,14 @@ const (
 
 type ratingsCursor struct {
 	V    int      `json:"v"`
+	User string   `json:"user"` // lower case
 	Full int64    `json:"full"`
 	Head []string `json:"head,omitempty"`
 }
 
 type diaryCursor struct {
 	V      int    `json:"v"`
+	User   string `json:"user"` // lower case
 	Full   int64  `json:"full"`
 	Newest string `json:"newest,omitempty"`
 }
@@ -181,11 +183,7 @@ func (p *Provider) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncL
 	if rd.finished() {
 		resp.NextCursor = rd.nextCursor
 	} else {
-		token, err := p.parkRead(rd)
-		if err != nil {
-			return fail(err, noun+" token")
-		}
-		resp.NextPageToken = token
+		resp.NextPageToken = p.parkRead(rd)
 	}
 	p.keep(sess)
 	return resp, nil
@@ -195,12 +193,12 @@ func (p *Provider) newListRead(username string, kind letterboxd.ListKind, rawCur
 	rd := &listRead{
 		ListReader: letterboxd.NewListReader(kind, username),
 		username:   username,
-		touched:    now,
 	}
 	switch kind {
 	case letterboxd.ListRatings:
 		var prev ratingsCursor
-		if strings.TrimSpace(rawCursor) != "" && json.Unmarshal([]byte(rawCursor), &prev) == nil && prev.V == cursorVersion && prev.Full > 0 {
+		if strings.TrimSpace(rawCursor) != "" && json.Unmarshal([]byte(rawCursor), &prev) == nil && prev.V == cursorVersion &&
+			prev.User == strings.ToLower(username) && prev.Full > 0 {
 			rd.prevRatings = prev
 			if now.Sub(time.Unix(prev.Full, 0)) < fullRatingsEvery && len(prev.Head) > 0 {
 				seen := make(map[string]bool, len(prev.Head))
@@ -220,7 +218,8 @@ func (p *Provider) newListRead(username string, kind letterboxd.ListKind, rawCur
 		}
 	case letterboxd.ListDiary:
 		var prev diaryCursor
-		if strings.TrimSpace(rawCursor) != "" && json.Unmarshal([]byte(rawCursor), &prev) == nil && prev.V == cursorVersion && prev.Full > 0 {
+		if strings.TrimSpace(rawCursor) != "" && json.Unmarshal([]byte(rawCursor), &prev) == nil && prev.V == cursorVersion &&
+			prev.User == strings.ToLower(username) && prev.Full > 0 {
 			rd.prevDiary = prev
 			if now.Sub(time.Unix(prev.Full, 0)) < fullDiaryEvery && prev.Newest != "" {
 				if newest, err := time.Parse("2006-01-02", prev.Newest); err == nil {
@@ -304,7 +303,7 @@ func (p *Provider) finalizeListRead(rd *listRead) error {
 
 	switch rd.Kind {
 	case letterboxd.ListRatings:
-		next := ratingsCursor{V: cursorVersion, Full: rd.prevRatings.Full}
+		next := ratingsCursor{V: cursorVersion, User: strings.ToLower(rd.username), Full: rd.prevRatings.Full}
 		if !rd.incremental {
 			next.Full = rd.readAt.Unix()
 		}
@@ -314,7 +313,7 @@ func (p *Provider) finalizeListRead(rd *listRead) error {
 		raw, _ := json.Marshal(next)
 		rd.nextCursor = string(raw)
 	case letterboxd.ListDiary:
-		next := diaryCursor{V: cursorVersion, Full: rd.prevDiary.Full, Newest: rd.prevDiary.Newest}
+		next := diaryCursor{V: cursorVersion, User: strings.ToLower(rd.username), Full: rd.prevDiary.Full, Newest: rd.prevDiary.Newest}
 		if !rd.incremental {
 			next.Full = rd.readAt.Unix()
 		}
@@ -363,9 +362,8 @@ func (p *Provider) projectRemoteState(rd *listRead, film cachedFilm, poster lett
 }
 
 // popRead atomically removes and returns the active read for token when it
-// matches username and kind. Pop-on-checkout makes token replay, concurrent
-// use, and leaked in-use locks structurally impossible, and refuses another
-// account's or kind's guess without evicting the owner's read.
+// matches username and kind, so no two calls use one read. Another account's or
+// kind's guess does not evict the owner's.
 func (p *Provider) popRead(token, username string, kind letterboxd.ListKind) (*listRead, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -375,23 +373,18 @@ func (p *Provider) popRead(token, username string, kind letterboxd.ListKind) (*l
 		return nil, false
 	}
 	delete(p.reads, token)
-	rd.touched = p.now()
 	return rd, true
 }
 
 // parkRead stores rd under a fresh random page token and returns it.
-func (p *Provider) parkRead(rd *listRead) (string, error) {
-	var raw [12]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	token := hex.EncodeToString(raw[:])
+func (p *Provider) parkRead(rd *listRead) string {
+	token := rand.Text()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.gcReadsLocked()
 	rd.touched = p.now()
 	p.reads[token] = rd
-	return token, nil
+	return token
 }
 
 func (p *Provider) gcReadsLocked() {
@@ -501,9 +494,6 @@ func (w *pageWarnings) list() []string {
 	}
 	var out []string
 	add := func(names []string, one, many string) {
-		if one == "" {
-			return
-		}
 		switch len(names) {
 		case 0:
 		case 1:

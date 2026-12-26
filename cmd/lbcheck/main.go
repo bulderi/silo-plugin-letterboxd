@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -41,7 +42,6 @@ func main() {
 	tmdbID := flag.Int("tmdb", 0, "TMDB id of a movie that is NOT on the watchlist (with -write) and NOT rated (with -rate)")
 	interval := flag.Duration("interval", 1500*time.Millisecond, "minimum time between requests")
 	solver := flag.String("flaresolverr", "", "FlareSolverr URL, such as http://localhost:8191, that loads challenged public pages")
-	debug = flag.Bool("debug", false, "after loading the front page, show the page's person script with values redacted")
 	flag.Parse()
 
 	username := strings.TrimSpace(os.Getenv("LETTERBOXD_USERNAME"))
@@ -89,11 +89,7 @@ func main() {
 		fail("the settings page does not show %s as the signed-in member", username)
 	}
 	if !*write && !*rate && !*rerate && !*logEntry {
-		fmt.Println("   only -write, -rate, -rerate, or -log proves the cookie works")
-	}
-	if *debug {
-		debugPage(ctx, client, "/", username)
-		debugPage(ctx, client, letterboxd.ListPath(letterboxd.ListWatchlist, username), username)
+		fmt.Println("   only -write, -rate, -rerate, or -log proves that changes work")
 	}
 
 	step("read watchlist")
@@ -146,10 +142,14 @@ func main() {
 		checkWatchlistWrite(ctx, client, username, film, lids)
 	}
 	if *rerate {
-		checkRerate(ctx, client, username, film, ratings[film.LID])
+		if err := checkRerate(ctx, client, username, film, ratings[film.LID]); err != nil {
+			fail("%v", err)
+		}
 	}
 	if *rate {
-		checkRatingWrite(ctx, client, username, film, ratings)
+		if err := checkRatingWrite(ctx, client, username, film, ratings); err != nil {
+			fail("%v", err)
+		}
 	}
 	if *logEntry {
 		checkDiaryWrite(ctx, client, username, film)
@@ -185,11 +185,12 @@ func checkDiaryWrite(ctx context.Context, client *letterboxd.Client, username st
 	}
 	fmt.Printf("   logged entry %s (rewatch %v, rating %d/10)\n", entry.ID, entry.Rewatch, entry.Rating)
 	cleanup := func() {
-		if err := client.DeleteLogEntry(ctx, entry.ID); err != nil {
-			fail("delete: %v (delete it at %s%s)", err, letterboxd.DefaultBaseURL, letterboxd.DiaryDayPath(username, today))
-		}
-		if err := client.SetRating(ctx, film.LID, film.Slug, 0); err != nil {
-			fail("unrate: %v", err)
+		if err := errors.Join(
+			client.DeleteLogEntry(ctx, entry.ID),
+			client.SetRating(ctx, film.LID, film.Slug, 0),
+		); err != nil {
+			fail("delete and unrate: %v (check %s%s and %s/film/%s/)", err,
+				letterboxd.DefaultBaseURL, letterboxd.DiaryDayPath(username, today), letterboxd.DefaultBaseURL, film.Slug)
 		}
 	}
 	if logged, err = client.DiaryHasFilm(ctx, username, film.LID, today); err != nil || !logged {
@@ -242,14 +243,14 @@ func checkFilmRelation(ctx context.Context, client *letterboxd.Client, oldest le
 
 func checkWatchlistWrite(ctx context.Context, client *letterboxd.Client, username string, film letterboxd.FilmPage, lids map[string]bool) {
 	step("add and remove")
-	if err := client.SetInWatchlist(ctx, film.LID, film.Slug, true); err != nil {
-		fail("add: %v", err)
+	// A failed add may still have reached the site, so remove the film anyway.
+	if err := errors.Join(
+		client.SetInWatchlist(ctx, film.LID, film.Slug, true),
+		client.SetInWatchlist(ctx, film.LID, film.Slug, false),
+	); err != nil {
+		fail("%v (the film may still be on the watchlist: %s/film/%s/)", err, letterboxd.DefaultBaseURL, film.Slug)
 	}
-	fmt.Println("   added")
-	if err := client.SetInWatchlist(ctx, film.LID, film.Slug, false); err != nil {
-		fail("remove: %v (the film may still be on the watchlist: %s/film/%s/)", err, letterboxd.DefaultBaseURL, film.Slug)
-	}
-	fmt.Println("   removed")
+	fmt.Println("   added and removed")
 	after, err := readWatchlist(ctx, client, username)
 	if err != nil {
 		fail("%v", err)
@@ -260,96 +261,74 @@ func checkWatchlistWrite(ctx context.Context, client *letterboxd.Client, usernam
 }
 
 // checkRatingWrite rates the film 3.5 stars, then 4, reads each back, and
-// removes the rating. Each new rating must put the film first in the
-// most-recently-rated order, which the plugin's short ratings reads rely on.
-func checkRatingWrite(ctx context.Context, client *letterboxd.Client, username string, film letterboxd.FilmPage, before map[string]int) {
+// removes the rating, also when a step fails.
+func checkRatingWrite(ctx context.Context, client *letterboxd.Client, username string, film letterboxd.FilmPage, before map[string]int) error {
 	step("rate, read back, and unrate")
-	for _, rating := range []int{7, 8} {
-		if err := client.SetRating(ctx, film.LID, film.Slug, rating); err != nil {
-			fail("rate %d: %v (check %s/film/%s/)", rating, err, letterboxd.DefaultBaseURL, film.Slug)
-		}
-		// The most recently rated film is the first on the first page.
-		page, err := client.ListPage(ctx, letterboxd.ListRatings, letterboxd.ListPath(letterboxd.ListRatings, username))
-		if err != nil {
-			fail("%v", err)
-		}
-		if len(page.Films) == 0 || page.Films[0].LID != film.LID {
-			fail("rated %d, but the film is not the most recently rated; short ratings reads would miss the change", rating)
-		}
-		if page.Films[0].Rating != rating {
-			fail("rated %d, read back %d", rating, page.Films[0].Rating)
-		}
-		fmt.Printf("   rated %d/10, read back first in the list\n", rating)
+	err := rateAndReadBack(ctx, client, username, film, 7, 8)
+	if undoErr := client.SetRating(ctx, film.LID, film.Slug, 0); undoErr != nil {
+		return errors.Join(err, fmt.Errorf("unrate: %w (the film may still be rated: %s/film/%s/)", undoErr, letterboxd.DefaultBaseURL, film.Slug))
 	}
-	if err := client.SetRating(ctx, film.LID, film.Slug, 0); err != nil {
-		fail("unrate: %v (the film may still be rated: %s/film/%s/)", err, letterboxd.DefaultBaseURL, film.Slug)
+	if err != nil {
+		return err
 	}
 	after, err := readRatings(ctx, client, username)
 	if err != nil {
-		fail("%v", err)
+		return err
 	}
 	if _, rated := after[film.LID]; rated || len(after) != len(before) {
-		fail("ratings changed: %d rated films before, %d after", len(before), len(after))
+		return fmt.Errorf("ratings changed: %d rated films before, %d after", len(before), len(after))
 	}
 	fmt.Println("   unrated")
+	return nil
 }
 
-// checkRerate changes an older rating by half a star and checks the film
-// becomes the most recently rated, which the plugin's short ratings reads rely
-// on to see changed ratings. It then sets the old rating back; the film stays
-// first in the most-recently-rated order.
-func checkRerate(ctx context.Context, client *letterboxd.Client, username string, film letterboxd.FilmPage, old int) {
+// checkRerate changes an older rating by half a star and sets the old rating
+// back, also when a step fails; the film stays first in the
+// most-recently-rated order.
+func checkRerate(ctx context.Context, client *letterboxd.Client, username string, film letterboxd.FilmPage, old int) error {
 	step("change an older rating and set it back")
-	ratingsPath := letterboxd.ListPath(letterboxd.ListRatings, username)
-	page, err := client.ListPage(ctx, letterboxd.ListRatings, ratingsPath)
+	page, err := client.ListPage(ctx, letterboxd.ListRatings, letterboxd.ListPath(letterboxd.ListRatings, username))
 	if err != nil {
-		fail("%v", err)
+		return err
 	}
 	if len(page.Films) > 0 && page.Films[0].LID == film.LID {
-		fail("this film is already the most recently rated, which proves nothing; pick an older rating")
+		return errors.New("this film is already the most recently rated, which proves nothing; pick an older rating")
 	}
 	changed := old + 1
 	if old == 10 {
 		changed = old - 1
 	}
-	for _, rating := range []int{changed, old} {
-		if err := client.SetRating(ctx, film.LID, film.Slug, rating); err != nil {
-			fail("rate %d: %v (your rating was %d/10: %s/film/%s/)", rating, err, old, letterboxd.DefaultBaseURL, film.Slug)
+	if err = rateAndReadBack(ctx, client, username, film, changed, old); err != nil {
+		if undoErr := client.SetRating(ctx, film.LID, film.Slug, old); undoErr != nil {
+			err = errors.Join(err, fmt.Errorf("set back: %w (your rating was %d/10: %s/film/%s/)", undoErr, old, letterboxd.DefaultBaseURL, film.Slug))
 		}
-		page, err := client.ListPage(ctx, letterboxd.ListRatings, ratingsPath)
+		return err
+	}
+	fmt.Printf("   your rating is %d/10 again\n", old)
+	return nil
+}
+
+// rateAndReadBack gives the film each rating in turn. Each must put the film
+// first in the most-recently-rated order, which the plugin's short ratings
+// reads rely on to see changed ratings.
+func rateAndReadBack(ctx context.Context, client *letterboxd.Client, username string, film letterboxd.FilmPage, ratings ...int) error {
+	for _, rating := range ratings {
+		if err := client.SetRating(ctx, film.LID, film.Slug, rating); err != nil {
+			return fmt.Errorf("rate %d: %w", rating, err)
+		}
+		page, err := client.ListPage(ctx, letterboxd.ListRatings, letterboxd.ListPath(letterboxd.ListRatings, username))
 		if err != nil {
-			fail("%v (your rating was %d/10)", err, old)
+			return err
 		}
 		if len(page.Films) == 0 || page.Films[0].LID != film.LID {
-			if rating == changed {
-				_ = client.SetRating(ctx, film.LID, film.Slug, old)
-			}
-			fail("rated %d, but the film did not become the most recently rated; short ratings reads would miss changed ratings until the daily full read", rating)
+			return fmt.Errorf("rated %d, but the film is not the most recently rated; short ratings reads would miss the change until the daily full read", rating)
 		}
 		if page.Films[0].Rating != rating {
-			fail("rated %d, read back %d (your rating was %d/10)", rating, page.Films[0].Rating, old)
+			return fmt.Errorf("rated %d, read back %d", rating, page.Films[0].Rating)
 		}
 		fmt.Printf("   rated %d/10, read back first in the list\n", rating)
 	}
-	fmt.Printf("   your rating is %d/10 again\n", old)
-}
-
-var debug *bool
-
-// debugPage prints the redacted person script of a page.
-func debugPage(ctx context.Context, client *letterboxd.Client, path, login string) {
-	info, err := client.DebugPage(ctx, path, login)
-	if err != nil {
-		fmt.Printf("   debug %s: %v\n", path, err)
-		return
-	}
-	fmt.Printf("   debug GET %s -> %d (final %s), %d bytes, cookies %v\n",
-		path, info.Status, info.FinalPath, info.BodyBytes, info.CookieNames)
-	if info.PersonBlock == "" {
-		fmt.Println("   debug: no person block found")
-		return
-	}
-	fmt.Printf("   debug person block:\n%s\n", info.PersonBlock)
+	return nil
 }
 
 func step(name string) { fmt.Println(name) }

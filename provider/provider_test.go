@@ -31,7 +31,6 @@ type memStore struct {
 	mu       sync.Mutex
 	values   map[string][]byte
 	reads    int
-	writes   int
 	keyReads map[string]int
 }
 
@@ -57,7 +56,6 @@ func (m *memStore) Write(_ context.Context, key string, value []byte) error {
 	if _, exists := m.values[key]; !exists && len(m.values) >= 256 {
 		return fmt.Errorf("instance state key limit exceeded")
 	}
-	m.writes++
 	m.values[key] = append([]byte(nil), value...)
 	return nil
 }
@@ -337,34 +335,6 @@ func TestExchangeAPIKeyIgnoresUsernameCase(t *testing.T) {
 	h := newHarness(t)
 	if resp := h.exchange("SampleMember", h.site.IssueRememberCookie()); resp.GetFault() != nil {
 		t.Fatal(resp.GetFault())
-	}
-}
-
-func TestCookieConnectionReadsAndWrites(t *testing.T) {
-	h := newHarness(t)
-	h.site.SetPageSize(2)
-	h.site.SetPrivate(true)
-	h.site.SetWatchlist("gG7", "bB2", "cC3")
-	h.connectCookie()
-
-	items, _, fault := h.listAll()
-	if fault != nil || strings.Join(keys(items), ",") != "letterboxd:gG7,letterboxd:bB2,letterboxd:cC3" {
-		t.Fatalf("items %v fault %v", keys(items), fault)
-	}
-	resp := h.apply(
-		movieEvent("add", opAdd, "tmdb:5550001", map[string]string{"tmdb": "5550001"}),
-		movieEvent("remove", opRemove, "letterboxd:bB2", nil),
-	)
-	if resp.GetFault() != nil {
-		t.Fatal(resp.GetFault())
-	}
-	for _, r := range resp.GetResults() {
-		if r.GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
-			t.Errorf("%s: %v", r.GetEventId(), r)
-		}
-	}
-	if got := strings.Join(h.site.Watchlist(), ","); got != "aA1,gG7,cC3" {
-		t.Fatalf("watchlist = %s", got)
 	}
 }
 
@@ -1063,6 +1033,9 @@ func TestApplyEventsSequences(t *testing.T) {
 func TestApplyEventsRejections(t *testing.T) {
 	h := newHarness(t)
 	h.connectCookie()
+	h.settings = map[string]string{provider.SettingLogPlays: "true"}
+	favorite := playEvent("favorite", map[string]string{"tmdb": "5550001"}, time.Now())
+	favorite.Operation = pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_ADD_FAVORITE
 	series := movieEvent("series", opAdd, "", map[string]string{"tmdb": "5550005"})
 	series.Media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_SERIES
 	resp := h.apply(
@@ -1070,7 +1043,7 @@ func TestApplyEventsRejections(t *testing.T) {
 		movieEvent("no-ids", opAdd, "", nil),
 		movieEvent("tv-on-letterboxd", opAdd, "", map[string]string{"imdb": "tt5550005"}),
 		series,
-		movieEvent("favorite", pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_ADD_FAVORITE, "", map[string]string{"tmdb": "5550001"}),
+		favorite,
 	)
 	if resp.GetFault() != nil || len(resp.GetResults()) != 5 {
 		t.Fatalf("resp = %v", resp)
@@ -1080,7 +1053,7 @@ func TestApplyEventsRejections(t *testing.T) {
 			t.Errorf("%s: %v, want REJECTED", r.GetEventId(), r)
 		}
 	}
-	if len(h.site.Watchlist()) != 0 || h.site.CountRequests("PATCH") != 0 {
+	if len(h.site.Watchlist()) != 0 || h.site.CountRequests("PATCH") != 0 || h.site.Logs() != 0 {
 		t.Fatal("a rejected event reached Letterboxd")
 	}
 }

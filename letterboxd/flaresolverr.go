@@ -146,6 +146,10 @@ func (c *Client) solve(ctx context.Context, path string, follow bool) (response,
 	if !follow && final.EscapedPath() != path && final.Path != path {
 		return response{}, &StatusError{Method: http.MethodGet, Path: path, Status: http.StatusFound}
 	}
+	// FlareSolverr reports status 200 for every page it could load.
+	if isNotFoundPage(body) {
+		status = http.StatusNotFound
+	}
 	raw, err := classifyResponse(status, body, final.Path, "", false)
 	if err != nil {
 		return response{}, err

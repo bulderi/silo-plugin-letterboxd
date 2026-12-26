@@ -18,21 +18,16 @@ type limitMemStore struct {
 	mu         sync.Mutex
 	values     map[string][]byte
 	failWrites bool
-	onRead     func(key string)
 	onWrite    func(key string)
 }
 
 func (m *limitMemStore) Read(_ context.Context, key string) ([]byte, bool, error) {
 	m.mu.Lock()
-	hook := m.onRead
 	v, ok := m.values[key]
 	if ok {
 		v = append([]byte(nil), v...)
 	}
 	m.mu.Unlock()
-	if hook != nil {
-		hook(key)
-	}
 	return v, ok, nil
 }
 
@@ -318,5 +313,35 @@ func TestAccountStoreConcurrency(t *testing.T) {
 		if _, found, err := accounts.newestEntry(ctx, user, "L9"); err != nil || !found {
 			t.Fatalf("%s L9: found=%v err=%v, want kept", user, found, err)
 		}
+	}
+}
+
+// A rating of an entry can finish after a newer viewing was logged or the
+// film's entries were forgotten. It must not bring the old entry back, or the
+// next rating would overwrite the earlier viewing's.
+func TestReplaceEntryNeverBringsAnEntryBack(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	accounts := &accountStore{store: &limitMemStore{values: map[string][]byte{}}, now: func() time.Time { return now }}
+	older := loggedEntry{LID: "L1", ID: "e1", Logged: now.Unix(), Updated: "1"}
+	newer := loggedEntry{LID: "L1", ID: "e2", Logged: now.Unix(), Updated: "1"}
+	for _, entry := range []loggedEntry{older, newer} {
+		if err := accounts.addEntry(ctx, "user", entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	older.Updated = "2"
+	if err := accounts.replaceEntry(ctx, "user", older); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := accounts.newestEntry(ctx, "user", "L1"); err != nil || !found || got != newer {
+		t.Fatalf("newest = %+v, %v, %v; want %+v", got, found, err, newer)
+	}
+	accounts.dropFilmEntries(ctx, "user", "L1")
+	if err := accounts.replaceEntry(ctx, "user", newer); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, _ := accounts.newestEntry(ctx, "user", "L1"); found {
+		t.Fatalf("forgotten entry came back: %+v", got)
 	}
 }

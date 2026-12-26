@@ -25,10 +25,7 @@ func TestClientRedirectPolicies(t *testing.T) {
 		}))
 		defer site.Close()
 
-		c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := newClient(t, site.URL)
 		c.SetSession(letterboxd.Session{Remember: "remember"})
 		if _, err := c.FilmByExternalID(ctx, "tmdb", "1"); err == nil {
 			t.Fatal("want an error for a redirect to another host")
@@ -47,10 +44,7 @@ func TestClientRedirectPolicies(t *testing.T) {
 		defer site.Close()
 		siteURL = site.URL
 
-		c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := newClient(t, site.URL)
 		if _, err := c.FilmByExternalID(ctx, "tmdb", "1"); err == nil || !strings.Contains(err.Error(), "another site") {
 			t.Fatalf("scheme-change redirect = %v, want off-site error", err)
 		}
@@ -64,10 +58,7 @@ func TestClientRedirectPolicies(t *testing.T) {
 		}))
 		defer site.Close()
 
-		c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := newClient(t, site.URL)
 		if _, err := c.FilmByExternalID(ctx, "tmdb", "1"); err == nil || !strings.Contains(err.Error(), "stopped after") {
 			t.Fatalf("redirect loop = %v, want max-redirects error", err)
 		}
@@ -83,10 +74,7 @@ func TestIsSignedInAsIgnoresCase(t *testing.T) {
 			`<input name="username" value="SampleMember">`))
 	}))
 	defer site.Close()
-	c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := newClient(t, site.URL)
 	// "en" matches other fields' values, not the username field.
 	for username, want := range map[string]bool{"samplemember": true, "SAMPLEMEMBER": true, "someoneelse": false, "en": false} {
 		got, err := c.IsSignedInAs(context.Background(), username)
@@ -100,10 +88,7 @@ func TestSessionCanWrite(t *testing.T) {
 	site := fakesite.New(t)
 	site.AddFilms(quietHarbor)
 	site.Challenge("/", true) // front page challenged; film slug avoids it
-	c, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := newClient(t, site.URL)
 	c.SetSession(letterboxd.Session{Remember: site.IssueRememberCookie()})
 	if ok, err := c.SessionCanWrite(context.Background(), quietHarbor.Slug); err != nil || !ok {
 		t.Fatalf("live cookie: %v, %v", ok, err)
@@ -118,10 +103,7 @@ func TestSessionCanWrite(t *testing.T) {
 	// Missing film page falls back to the front page rather than misreporting
 	// ErrNotFound as a live session.
 	site.Challenge("/", false)
-	fresh, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	fresh := newClient(t, site.URL)
 	if ok, err := fresh.SessionCanWrite(context.Background(), "missing-slug"); err != nil || ok {
 		t.Fatalf("dead cookie with missing slug: %v, %v; want false, nil", ok, err)
 	}

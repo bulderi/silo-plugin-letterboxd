@@ -34,7 +34,6 @@ func FuzzParseWatchlistPage(f *testing.F) {
 		"watchlist_page1.html",
 		"watchlist_page2.html",
 		"watchlist_empty.html",
-		"watchlist_nogrid.html",
 		"home_signed_out.html",
 	)
 	f.Add([]byte{})
@@ -157,20 +156,6 @@ func FuzzSettingsUsername(f *testing.F) {
 		got := settingsUsername(body)
 		if got != strings.TrimSpace(got) {
 			t.Fatalf("settingsUsername returned untrimmed value %q", got)
-		}
-	})
-}
-
-func FuzzRedactPersonBlock(f *testing.F) {
-	f.Add([]byte(`<script>person = { username: "SampleMember", email: "me@example.com", note: 'secret', esc: "a\"b", token: abcdefghijklmnopqrstuvwxyz123456 };</script>`), "samplemember")
-	f.Add([]byte(`<script>person = { username: 'SampleMember', raw: "unterminated`), "SampleMember")
-	f.Add([]byte(`<html><body>no person script</body></html>`), "")
-	f.Add([]byte{}, "samplemember")
-
-	f.Fuzz(func(t *testing.T, body []byte, username string) {
-		got := redactPersonBlock(body, username)
-		if len(got) > 8000 {
-			t.Fatalf("redacted person block unexpectedly large: %d bytes", len(got))
 		}
 	})
 }

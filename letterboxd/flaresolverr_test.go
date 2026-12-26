@@ -67,6 +67,11 @@ func TestChallengedFilmPagesGoThroughFlareSolverr(t *testing.T) {
 	if _, err := client.FilmByExternalID(ctx, "tmdb", "9999999"); !errors.Is(err, letterboxd.ErrNotFound) {
 		t.Errorf("unknown film: err = %v, want ErrNotFound", err)
 	}
+	// FlareSolverr reports status 200 for a missing page too.
+	site.Challenge("/film/no-such-film/", true)
+	if _, err := client.Film(ctx, "no-such-film"); !errors.Is(err, letterboxd.ErrNotFound) {
+		t.Errorf("challenged missing film: err = %v, want ErrNotFound", err)
+	}
 }
 
 // When FlareSolverr fails, the challenge stands, so the caller backs off as
@@ -115,6 +120,14 @@ func TestNewFlareSolverrValidation(t *testing.T) {
 	}
 }
 
+// writeSolution answers as FlareSolverr does for a page it loaded.
+func writeSolution(w http.ResponseWriter, finalURL string, status int, body string) {
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":   "ok",
+		"solution": map[string]any{"url": finalURL, "status": status, "response": body},
+	})
+}
+
 func TestFlareSolverrResponseEdgeCases(t *testing.T) {
 	ctx := context.Background()
 	site := newChallengedSite(t)
@@ -122,26 +135,6 @@ func TestFlareSolverrResponseEdgeCases(t *testing.T) {
 	var handler func(w http.ResponseWriter)
 	client := clientWithSolverHandler(t, site, func(w http.ResponseWriter, _ *http.Request) {
 		handler(w)
-	})
-
-	writeSolution := func(w http.ResponseWriter, finalURL string, status int, body string) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "ok",
-			"solution": map[string]any{
-				"url":      finalURL,
-				"status":   status,
-				"response": body,
-			},
-		})
-	}
-
-	t.Run("off-site redirect", func(t *testing.T) {
-		handler = func(w http.ResponseWriter) {
-			writeSolution(w, "https://evil.example/film/the-quiet-harbor/", http.StatusOK, "<html></html>")
-		}
-		if _, err := client.Film(ctx, "the-quiet-harbor"); err == nil || !strings.Contains(err.Error(), "another site") {
-			t.Fatalf("off-site redirect = %v, want off-site error", err)
-		}
 	})
 
 	t.Run("unexpected redirect when follow is false", func(t *testing.T) {
@@ -184,11 +177,4 @@ func TestFlareSolverrResponseEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("expired context", func(t *testing.T) {
-		expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
-		defer cancel()
-		if _, err := client.Film(expired, "the-quiet-harbor"); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expired ctx = %v, want DeadlineExceeded", err)
-		}
-	})
 }

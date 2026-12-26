@@ -5,7 +5,6 @@ package fakesite
 
 import (
 	"bytes"
-	"embed"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -13,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,27 +22,23 @@ import (
 	"time"
 )
 
-//go:embed testdata/*.html
-var fixtures embed.FS
-
-// fixture returns one of the static HTML error fixtures.
-func fixture(t testing.TB, name string) []byte {
-	t.Helper()
-	body, err := fixtures.ReadFile("testdata/" + name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return body
-}
-
 const (
 	csrfCookie     = "com.xk72.webparts.csrf"
 	csrfValue      = "csrf-token-1"
 	sessionCookie  = "letterboxd.user.CURRENT"
 	rememberCookie = "letterboxd.user"
-	// UserAgent is the User-Agent every request must carry.
-	UserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
 )
+
+// Pages the site answers instead of the one asked for: Cloudflare's challenge,
+// and the site's own 403 and 404 pages, the last cut short. The 403 page has a
+// Cloudflare script that does not make it a challenge.
+const (
+	ChallengeHTML = `<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></body></html>`
+	ForbiddenHTML = `<!DOCTYPE html><html><head><title>Letterboxd - Forbidden</title><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></head><body><section class="message"><p>This watchlist is private.</p></section></body></html>`
+	notFoundHTML  = `<!DOCTYPE html><html><head><title>Letterboxd - Not Found</title></head><body class="error message-dark"><h1><a href="/">Letterboxd</a></h1></body></html>`
+)
+
+var chromeVersion = regexp.MustCompile(`(?:Chrome/|"Google Chrome";v=")([0-9]+)`)
 
 // Film is a film the site knows about.
 type Film struct {
@@ -254,13 +250,13 @@ func (s *Site) Intercept(fn func(http.ResponseWriter, *http.Request) bool) {
 // WriteChallenge writes the Cloudflare challenge page response.
 func (s *Site) WriteChallenge(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusForbidden)
-	_, _ = w.Write(fixture(s.t, "challenge.html"))
+	_, _ = w.Write([]byte(ChallengeHTML))
 }
 
 // WriteForbidden writes Letterboxd's own 403 response.
 func (s *Site) WriteForbidden(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusForbidden)
-	_, _ = w.Write(fixture(s.t, "forbidden.html"))
+	_, _ = w.Write([]byte(ForbiddenHTML))
 }
 
 // AddReviewQuietly gives an entry a review without changing its whenUpdated,
@@ -279,11 +275,9 @@ func (s *Site) AddReviewQuietly(entryID string) {
 func (s *Site) EditEntry(entryID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.diary {
-		if s.diary[i].EntryID == entryID {
-			s.diary[i].Like = true
-			s.diary[i].Updated++
-		}
+	if i := s.entryIndex(entryID); i >= 0 {
+		s.diary[i].Like = true
+		s.diary[i].Updated++
 	}
 }
 
@@ -342,7 +336,7 @@ func (s *Site) sortDiary() {
 }
 
 // ReportRatedCount makes ratings pages report n rated films instead of the
-// real count; a negative n drops the heading from the page.
+// real count.
 func (s *Site) ReportRatedCount(n int) { s.mu.Lock(); s.ratedReported = &n; s.mu.Unlock() }
 
 // SetPageSize sets films per watchlist and ratings page.
@@ -418,8 +412,12 @@ func (s *Site) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.requests = append(s.requests, r.Method+" "+r.URL.Path)
-	if r.Header.Get("user-agent") != UserAgent {
-		s.t.Errorf("%s %s: unexpected user-agent %q", r.Method, r.URL.Path, r.Header.Get("user-agent"))
+	// A real Chrome names the same version in both.
+	agent := chromeVersion.FindStringSubmatch(r.Header.Get("user-agent"))
+	hint := chromeVersion.FindStringSubmatch(r.Header.Get("sec-ch-ua"))
+	if agent == nil || hint == nil || agent[1] != hint[1] {
+		s.t.Errorf("%s %s: user-agent %q and sec-ch-ua %q do not name one Chrome version",
+			r.Method, r.URL.Path, r.Header.Get("user-agent"), r.Header.Get("sec-ch-ua"))
 	}
 	if c, err := r.Cookie(sessionCookie); err == nil && s.remembered[c.Value] {
 		s.t.Errorf("%s %s: remember-me cookie was sent as %s", r.Method, r.URL.Path, sessionCookie)
@@ -453,19 +451,19 @@ func (s *Site) route(w http.ResponseWriter, r *http.Request) {
 	diaryRoot := "/" + s.username + "/diary/films/"
 	switch {
 	case path == "/":
-		s.writePage(w, signedIn, "Letterboxd", `<body class="home"></body>`)
+		s.writePage(w, "Letterboxd", `<body class="home"></body>`)
 	case path == "/settings/":
 		s.settingsPage(w, signedIn)
 	case path == watchlistRoot || strings.HasPrefix(path, watchlistRoot+"page/"):
 		s.watchlistPage(w, path, watchlistRoot, signedIn)
 	case path == ratingsRoot || strings.HasPrefix(path, ratingsRoot+"page/"):
-		s.ratingsPage(w, path, ratingsRoot, signedIn)
+		s.ratingsPage(w, path, ratingsRoot)
 	case strings.HasPrefix(path, diaryRoot+"for/"):
-		s.diaryDayPage(w, r, strings.Trim(strings.TrimPrefix(path, diaryRoot+"for/"), "/"), signedIn)
+		s.diaryDayPage(w, r, strings.Trim(strings.TrimPrefix(path, diaryRoot+"for/"), "/"))
 	case path == diaryRoot || strings.HasPrefix(path, diaryRoot+"page/"):
-		s.diaryPage(w, path, diaryRoot, signedIn)
+		s.diaryPage(w, path, diaryRoot)
 	case strings.HasPrefix(path, "/film/"):
-		s.filmPage(w, r, strings.Trim(strings.TrimPrefix(path, "/film/"), "/"), signedIn)
+		s.filmPage(w, r, strings.Trim(strings.TrimPrefix(path, "/film/"), "/"))
 	case strings.HasPrefix(path, "/tmdb/") || strings.HasPrefix(path, "/imdb/"):
 		s.externalRedirect(w, r, path)
 	case strings.HasPrefix(path, "/api/v0/me/watchlist/") && r.Method == http.MethodPatch:
@@ -492,7 +490,7 @@ func (s *Site) settingsPage(w http.ResponseWriter, signedIn bool) {
 	if signedIn {
 		body = `<body class="settings"><form><input name="username" value="` + s.username + `"></form></body>`
 	}
-	s.writePage(w, signedIn, "Settings", body)
+	s.writePage(w, "Settings", body)
 }
 
 func (s *Site) signedIn(r *http.Request) bool {
@@ -519,8 +517,7 @@ func (s *Site) newSession(w http.ResponseWriter) {
 
 func (s *Site) watchlistPage(w http.ResponseWriter, path, root string, signedIn bool) {
 	if s.private && !signedIn {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(fixture(s.t, "forbidden.html"))
+		s.WriteForbidden(w)
 		return
 	}
 	page, start, end, ok := s.pageBounds(path, root, len(s.watchlist))
@@ -538,7 +535,7 @@ func (s *Site) watchlistPage(w http.ResponseWriter, path, root string, signedIn 
 	var b strings.Builder
 	b.WriteString(`<body class="watchlist"><div class="cols-2 js-watchlist-content"` + count + `><ul class="grid">`)
 	for _, lid := range s.watchlist[start:end] {
-		f, ok := s.filmByLID(lid)
+		f, ok := s.filmsByLID[lid]
 		if !ok {
 			s.t.Errorf("watchlist has unknown LID %q", lid)
 			continue
@@ -552,7 +549,7 @@ func (s *Site) watchlistPage(w http.ResponseWriter, path, root string, signedIn 
 		b.WriteString(`<div class="paginate-nextprev paginate-disabled"><span class="next">Older</span></div>`)
 	}
 	b.WriteString(`</div></body>`)
-	s.writePage(w, signedIn, "Watchlist", b.String())
+	s.writePage(w, "Watchlist", b.String())
 }
 
 // ratingsPage serves /<member>/films/rated/.5-5/by/rated-date/ the way the
@@ -560,7 +557,7 @@ func (s *Site) watchlistPage(w http.ResponseWriter, path, root string, signedIn 
 // a heading with the number of rated films (or the empty-list message), then
 // a grid whose tiles show the member's rating. The heading carries rating
 // spans of its own, outside the grid.
-func (s *Site) ratingsPage(w http.ResponseWriter, path, root string, signedIn bool) {
+func (s *Site) ratingsPage(w http.ResponseWriter, path, root string) {
 	page, start, end, ok := s.pageBounds(path, root, len(s.ratingOrder))
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
@@ -573,9 +570,8 @@ func (s *Site) ratingsPage(w http.ResponseWriter, path, root string, signedIn bo
 	var b strings.Builder
 	b.WriteString(`<body class="films-watched">`)
 	stars := `<span class="rating -tiny rated-1"> ½ </span> and <span class="rating -tiny rated-10"> ★★★★★ </span>`
-	switch {
-	case count < 0:
-	case count == 0:
+	switch count {
+	case 0:
 		b.WriteString(`<section class="ui-block-header filtered-message body-text -small  empty-text"><p class="ui-block-heading">` +
 			`<span class="replace-if-you" data-replacement="You haven’t" data-person="` + s.username + `">Sample hasn’t</span> watched any films rated between ` + stars + `.</p></section>`)
 	default:
@@ -585,11 +581,11 @@ func (s *Site) ratingsPage(w http.ResponseWriter, path, root string, signedIn bo
 		}
 		fmt.Fprintf(&b, `<section class="ui-block-header filtered-message body-text -small "><p class="ui-block-heading">`+
 			`<span class="replace-if-you" data-replacement="You’ve" data-person="%s">Sample has</span> watched %s %s rated between %s.</p></section>`,
-			s.username, thousands(count), films, stars)
+			s.username, strconv.Itoa(count), films, stars)
 	}
 	b.WriteString(`<ul class="grid -p70">`)
 	for _, lid := range s.ratingOrder[start:end] {
-		f, ok := s.filmByLID(lid)
+		f, ok := s.filmsByLID[lid]
 		if !ok {
 			s.t.Errorf("ratings have unknown LID %q", lid)
 			continue
@@ -602,12 +598,12 @@ func (s *Site) ratingsPage(w http.ResponseWriter, path, root string, signedIn bo
 		fmt.Fprintf(&b, `<div class="paginate-nextprev"><a class="next" href="%spage/%d/">Next</a></div>`, root, page+1)
 	}
 	b.WriteString(`</div></body>`)
-	s.writePage(w, signedIn, "Films", b.String())
+	s.writePage(w, "Films", b.String())
 }
 
 // diaryPage serves the diary like the real site: one row per entry, newest
 // first, each with its date link, film poster, and rating cell.
-func (s *Site) diaryPage(w http.ResponseWriter, path, root string, signedIn bool) {
+func (s *Site) diaryPage(w http.ResponseWriter, path, root string) {
 	page, start, end, ok := s.pageBounds(path, root, len(s.diary))
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
@@ -617,10 +613,10 @@ func (s *Site) diaryPage(w http.ResponseWriter, path, root string, signedIn bool
 	if end < len(s.diary) {
 		next = fmt.Sprintf(`<div class="paginate-nextprev"><a class="next" href="%spage/%d/">Older</a></div>`, root, page+1)
 	}
-	s.writeDiary(w, signedIn, s.diary[start:end], "any entries for films", next)
+	s.writeDiary(w, s.diary[start:end], "any entries for films", next)
 }
 
-func (s *Site) diaryDayPage(w http.ResponseWriter, r *http.Request, date string, signedIn bool) {
+func (s *Site) diaryDayPage(w http.ResponseWriter, r *http.Request, date string) {
 	day, err := time.Parse("2006/01/02", date)
 	if err != nil {
 		http.NotFound(w, r)
@@ -635,10 +631,10 @@ func (s *Site) diaryDayPage(w http.ResponseWriter, r *http.Request, date string,
 	// Like the real site, a day's page links the next day as "next".
 	next := fmt.Sprintf(`<div class="paginate-nextprev"><a class="next" href="/%s/diary/for/%s/">Next</a></div>`,
 		s.username, day.AddDate(0, 0, 1).Format("2006/01/02"))
-	s.writeDiary(w, signedIn, entries, "any entries for films on "+day.Format("2 January 2006"), next)
+	s.writeDiary(w, entries, "any entries for films on "+day.Format("2 January 2006"), next)
 }
 
-func (s *Site) writeDiary(w http.ResponseWriter, signedIn bool, entries []DiaryEntry, emptyWhat, next string) {
+func (s *Site) writeDiary(w http.ResponseWriter, entries []DiaryEntry, emptyWhat, next string) {
 	var b strings.Builder
 	b.WriteString(`<body class="diary">`)
 	if len(entries) == 0 {
@@ -646,7 +642,7 @@ func (s *Site) writeDiary(w http.ResponseWriter, signedIn bool, entries []DiaryE
 	}
 	b.WriteString(`<table class="table film-table" id="diary-table"><tbody>`)
 	for _, e := range entries {
-		f, ok := s.filmByLID(e.LID)
+		f, ok := s.filmsByLID[e.LID]
 		if !ok {
 			s.t.Errorf("diary has unknown LID %q", e.LID)
 			continue
@@ -659,7 +655,7 @@ func (s *Site) writeDiary(w http.ResponseWriter, signedIn bool, entries []DiaryE
 			f.UID, e.ViewingID, s.username, e.ViewingID, s.username, y, m, m, s.username, y, m, d, d, posterDiv(f), ratingSpan(e.Rating))
 	}
 	b.WriteString(`</tbody></table><div class="pagination">` + next + `</div></body>`)
-	s.writePage(w, signedIn, "Diary", b.String())
+	s.writePage(w, "Diary", b.String())
 }
 
 // checkRelation answers the Log form's question about a film: the member's
@@ -790,12 +786,8 @@ func (s *Site) postLogEntry(w http.ResponseWriter, r *http.Request, signedIn boo
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if _, ok := s.filmByLID(req.ProductionID); !ok {
+	if _, ok := s.filmsByLID[req.ProductionID]; !ok {
 		http.NotFound(w, r)
-		return
-	}
-	if s.refused[req.ProductionID] {
-		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	s.viewingN++
@@ -839,19 +831,7 @@ func (s *Site) pageBounds(path, root string, total int) (page, start, end int, o
 	return page, start, min(start+s.pageSize, total), true
 }
 
-func thousands(n int) string {
-	digits := strconv.Itoa(n)
-	var b strings.Builder
-	for i, d := range digits {
-		if i > 0 && (len(digits)-i)%3 == 0 {
-			b.WriteByte(',')
-		}
-		b.WriteRune(d)
-	}
-	return b.String()
-}
-
-func (s *Site) filmPage(w http.ResponseWriter, r *http.Request, slug string, signedIn bool) {
+func (s *Site) filmPage(w http.ResponseWriter, r *http.Request, slug string) {
 	f, ok := s.films[slug]
 	if !ok || s.missing[slug] {
 		http.NotFound(w, r)
@@ -873,7 +853,7 @@ func (s *Site) filmPage(w http.ResponseWriter, r *http.Request, slug string, sig
 		fmt.Fprintf(&b, `<a href="http://www.imdb.com/title/%s/maindetails">IMDb</a>`, f.IMDbID)
 	}
 	b.WriteString(`</body>`)
-	s.writePage(w, signedIn, f.Title, b.String())
+	s.writePage(w, f.Title, b.String())
 }
 
 func (s *Site) externalRedirect(w http.ResponseWriter, r *http.Request, path string) {
@@ -894,7 +874,7 @@ func (s *Site) isWriteProbe(r *http.Request) bool {
 		return false
 	}
 	lid := strings.TrimPrefix(r.URL.Path, "/api/v0/me/watchlist/")
-	if _, known := s.filmByLID(lid); known {
+	if _, known := s.filmsByLID[lid]; known {
 		return false
 	}
 	body, _ := io.ReadAll(r.Body)
@@ -904,11 +884,10 @@ func (s *Site) isWriteProbe(r *http.Request) bool {
 
 func (s *Site) patchWatchlist(w http.ResponseWriter, r *http.Request, lid string, signedIn bool) {
 	if !signedIn || r.Header.Get("x-csrf-token") != csrfValue {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(fixture(s.t, "forbidden.html"))
+		s.WriteForbidden(w)
 		return
 	}
-	if _, ok := s.filmByLID(lid); !ok {
+	if _, ok := s.filmsByLID[lid]; !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -927,16 +906,10 @@ func (s *Site) patchWatchlist(w http.ResponseWriter, r *http.Request, lid string
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	kept := s.watchlist[:0:0]
-	for _, existing := range s.watchlist {
-		if existing != lid {
-			kept = append(kept, existing)
-		}
-	}
+	s.watchlist = without(s.watchlist, lid)
 	if in {
-		kept = append([]string{lid}, kept...)
+		s.watchlist = append([]string{lid}, s.watchlist...)
 	}
-	s.watchlist = kept
 	if s.rotate {
 		if c, err := r.Cookie(sessionCookie); err == nil {
 			delete(s.sessions, c.Value)
@@ -957,16 +930,11 @@ func (s *Site) patchWatchlist(w http.ResponseWriter, r *http.Request, lid string
 // stars from 0.5 to 5 and marks the film watched, {"rating":null} clears it.
 func (s *Site) patchRating(w http.ResponseWriter, r *http.Request, lid string, signedIn bool) {
 	if !signedIn || r.Header.Get("x-csrf-token") != csrfValue {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(fixture(s.t, "forbidden.html"))
+		s.WriteForbidden(w)
 		return
 	}
-	if _, ok := s.filmByLID(lid); !ok {
+	if _, ok := s.filmsByLID[lid]; !ok {
 		http.NotFound(w, r)
-		return
-	}
-	if s.refused[lid] {
-		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	body, _ := io.ReadAll(r.Body)
@@ -1002,15 +970,10 @@ func without(lids []string, lid string) []string {
 	return kept
 }
 
-func (s *Site) filmByLID(lid string) (Film, bool) {
-	f, ok := s.filmsByLID[lid]
-	return f, ok
-}
-
 // writePage wraps a body in the site's page template. Like the real site, the
 // person script always describes a guest: pages are cached templates and the
 // signed-in member is filled in by JavaScript, so nothing may rely on it.
-func (s *Site) writePage(w http.ResponseWriter, _ bool, title, body string) {
+func (s *Site) writePage(w http.ResponseWriter, title, body string) {
 	w.Header().Set("content-type", "text/html; charset=UTF-8")
 	_, _ = fmt.Fprintf(w, `<!DOCTYPE html><html lang="en"><head><title>%s</title><script>
 			person = {
@@ -1040,8 +1003,9 @@ func posterDiv(f Film) string {
 
 // SolverURL starts a fake FlareSolverr service on first use and returns its
 // base URL. Like the real one, it loads a page in a signed-out browser that
-// gets past the challenge, follows redirects, and answers the page's status,
-// final URL, and markup. Its requests are recorded as "SOLVE GET path".
+// gets past the challenge, follows redirects, and answers the page's final URL
+// and markup, with status 200 whatever the page's was. Its requests are
+// recorded as "SOLVE GET path".
 func (s *Site) SolverURL() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1094,13 +1058,17 @@ func (s *Site) solve(w http.ResponseWriter, r *http.Request) {
 		}
 		target = next.String()
 	}
+	body := rec.Body.String()
+	if rec.Code == http.StatusNotFound {
+		body = notFoundHTML
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"status":  "ok",
 		"message": "Challenge not detected!",
 		"solution": map[string]any{
 			"url":      target,
-			"status":   rec.Code,
-			"response": rec.Body.String(),
+			"status":   http.StatusOK,
+			"response": body,
 		},
 	})
 }

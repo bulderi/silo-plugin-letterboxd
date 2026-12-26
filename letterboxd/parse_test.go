@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bulderi/silo-plugin-letterboxd/internal/fakesite"
 	"github.com/bulderi/silo-plugin-letterboxd/letterboxd"
 )
 
@@ -34,16 +35,12 @@ func clientServing(t *testing.T, routes map[string][]byte) *letterboxd.Client {
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(srv.Close)
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return client
+	return newClient(t, srv.URL)
 }
 
 var (
-	challengeHTML = []byte(`<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></body></html>`)
-	forbiddenHTML = []byte(`<!DOCTYPE html><html><head><title>Letterboxd - Forbidden</title></head><body><p>Private.</p></body></html>`)
+	challengeHTML = []byte(fakesite.ChallengeHTML)
+	forbiddenHTML = []byte(fakesite.ForbiddenHTML)
 )
 
 func TestHomeChecksSitePage(t *testing.T) {
@@ -114,10 +111,9 @@ func TestReadEmptyWatchlistFixture(t *testing.T) {
 func TestWatchlistPageWithoutGridFails(t *testing.T) {
 	ctx := context.Background()
 	cases := map[string][]byte{
-		"watchlist_nogrid.html": fixture(t, "watchlist_nogrid.html"),
-		"home_signed_out.html":  fixture(t, "home_signed_out.html"),
-		"challenge":             challengeHTML,
-		"forbidden":             forbiddenHTML,
+		"home_signed_out.html": fixture(t, "home_signed_out.html"),
+		"challenge":            challengeHTML,
+		"forbidden":            forbiddenHTML,
 	}
 	for name, body := range cases {
 		client := clientServing(t, map[string][]byte{"/samplemember/watchlist/": body})
@@ -230,7 +226,6 @@ func TestRatingsFixtures(t *testing.T) {
 	// grid without the empty-list message, could otherwise remove ratings.
 	bad := map[string][]byte{
 		"ratings_unrated_tile.html": fixture(t, "ratings_unrated_tile.html"),
-		"watchlist_nogrid.html":     fixture(t, "watchlist_nogrid.html"),
 		"watchlist_empty.html":      fixture(t, "watchlist_empty.html"),
 		"home_signed_out.html":      fixture(t, "home_signed_out.html"),
 		"challenge":                 challengeHTML,
@@ -293,11 +288,10 @@ func TestDiaryFixtures(t *testing.T) {
 	}
 
 	bad := map[string][]byte{
-		"diary_bad_row.html":    fixture(t, "diary_bad_row.html"),
-		"watchlist_page1.html":  fixture(t, "watchlist_page1.html"),
-		"watchlist_nogrid.html": fixture(t, "watchlist_nogrid.html"),
-		"home_signed_out.html":  fixture(t, "home_signed_out.html"),
-		"challenge":             challengeHTML,
+		"diary_bad_row.html":   fixture(t, "diary_bad_row.html"),
+		"watchlist_page1.html": fixture(t, "watchlist_page1.html"),
+		"home_signed_out.html": fixture(t, "home_signed_out.html"),
+		"challenge":            challengeHTML,
 	}
 	for name, body := range bad {
 		c := clientServing(t, map[string][]byte{diaryPath: body})

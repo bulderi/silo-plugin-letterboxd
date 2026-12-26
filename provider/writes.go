@@ -134,22 +134,11 @@ func (b *writeBatch) verifyWritable(ctx context.Context) *pluginv1.WatchSyncFaul
 }
 
 func (b *writeBatch) applyOne(ctx context.Context, event *pluginv1.WatchSyncEvent) *pluginv1.WatchSyncApplyResult {
-	op := event.GetOperation()
-	switch op {
-	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_ADD_TO_WATCHLIST,
-		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_FROM_WATCHLIST,
-		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING,
-		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING,
-		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
-	default:
-		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST,
-			"Letterboxd sync handles the watchlist, ratings, and diary.")
-	}
 	if event.GetMedia().GetMediaType() != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE {
 		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST,
 			"Letterboxd sync handles movies only.")
 	}
-	switch op {
+	switch event.GetOperation() {
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_ADD_TO_WATCHLIST:
 		return b.applyWatchlist(ctx, event, true)
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_FROM_WATCHLIST:
@@ -163,8 +152,11 @@ func (b *writeBatch) applyOne(ctx context.Context, event *pluginv1.WatchSyncEven
 		return b.applyRating(ctx, event, rating)
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING:
 		return b.applyRating(ctx, event, 0)
-	default: // MARK_WATCHED
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
 		return b.applyPlay(ctx, event)
+	default:
+		return rejected(event, pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_REQUEST,
+			"Letterboxd sync handles the watchlist, ratings, and diary.")
 	}
 }
 
@@ -240,6 +232,11 @@ func (b *writeBatch) applyPlay(ctx context.Context, event *pluginv1.WatchSyncEve
 		return early
 	}
 
+	unlock, err := b.p.lockDiary(ctx, b.username)
+	if err != nil {
+		return b.writeResult(event, target, err, false)
+	}
+	defer unlock()
 	day := watchedAt.In(b.p.location)
 	exists, err := b.client.DiaryHasFilm(ctx, b.username, target.lid, day)
 	switch {

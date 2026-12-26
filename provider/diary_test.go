@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -562,4 +563,83 @@ func TestDiaryDayForbiddenVerifiesCookie(t *testing.T) {
 			t.Fatalf("write probes = %d, want 1", n)
 		}
 	})
+}
+
+// Silo sends a play the member just finished outside the connection's sync, so
+// two calls can carry the same play at once, and two profiles can share an
+// account. The diary must still get it once: the plugin cannot remove the copy.
+func TestConcurrentCallsLogAPlayOnce(t *testing.T) {
+	h := newDiaryHarness(t)
+	h.connectCookie()
+	h.apply(playEvent("warm-up", map[string]string{"tmdb": "5550002"}, diaryNow))
+	var wg sync.WaitGroup
+	for i := range 8 {
+		auth := h.authContext()
+		if i%2 == 1 {
+			auth.Credentials = &pluginv1.WatchSyncCredentials{
+				AccessToken: h.creds.GetAccessToken(), RefreshToken: h.creds.GetRefreshToken(),
+				SecretAttributes: map[string]string{"username": "SampleMember"},
+			}
+		}
+		wg.Go(func() {
+			resp, err := h.p.ApplyEvents(t.Context(), &pluginv1.WatchSyncApplyEventsRequest{
+				Context: auth,
+				Events:  []*pluginv1.WatchSyncEvent{playEvent("play", map[string]string{"tmdb": "5550001"}, diaryNow.Add(time.Hour))},
+			})
+			if err != nil || (statuses(resp)["play"] != statusApplied && statuses(resp)["play"] != statusNoChange) {
+				t.Errorf("resp = %v, err = %v", resp, err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := h.site.Logs(); n != 2 {
+		t.Fatalf("diary entries added = %d, want the warm-up and one more: %+v", n, h.site.Diary())
+	}
+}
+
+// A call that waits for another call's play gives up when Silo does, and in
+// time to answer: Silo drops every result of a call that misses its deadline.
+func TestPlayWaitingForAnotherCallGivesUp(t *testing.T) {
+	h := newDiaryHarness(t)
+	h.connectCookie()
+	ids := map[string]string{"tmdb": "5550001"}
+	h.apply(playEvent("warm-up", ids, diaryNow))
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.site.Intercept(func(http.ResponseWriter, *http.Request) bool {
+		once.Do(func() { close(entered); <-release })
+		return false
+	})
+	play := func(ctx context.Context) pluginv1.WatchSyncApplyStatus {
+		resp, err := h.p.ApplyEvents(ctx, &pluginv1.WatchSyncApplyEventsRequest{
+			Context: h.authContext(), Events: []*pluginv1.WatchSyncEvent{playEvent("play", ids, diaryNow.Add(48*time.Hour))},
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		return statuses(resp)["play"]
+	}
+	first := make(chan pluginv1.WatchSyncApplyStatus, 1)
+	go func() { first <- play(context.Background()) }()
+	<-entered
+	cancelled, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	const headroom = 30 * time.Second
+	short, stop := context.WithTimeout(t.Context(), headroom+300*time.Millisecond)
+	defer stop()
+	for name, ctx := range map[string]context.Context{"cancelled": cancelled, "nearly spent": short} {
+		if got := play(ctx); got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
+			t.Errorf("%s: play = %v, want RETRY", name, got)
+		}
+	}
+	if left, _ := short.Deadline(); time.Until(left) < headroom/2 {
+		t.Errorf("the call answered %s before its deadline, want about %s", time.Until(left), headroom)
+	}
+	close(release)
+	if got := <-first; got != statusApplied {
+		t.Errorf("first play = %v, want APPLIED", got)
+	}
+	if n := h.site.Logs(); n != 2 {
+		t.Errorf("diary entries added = %d, want 2", n)
+	}
 }

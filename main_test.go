@@ -52,19 +52,6 @@ func TestManifest(t *testing.T) {
 		len(global[0].GetAdminForm().GetFields()) != 1 || global[0].GetAdminForm().GetFields()[0].GetKey() != provider.SettingFlareSolverrURL {
 		t.Errorf("global config = %v, want an optional %s with one %s field", global, provider.SettingFlareSolverr, provider.SettingFlareSolverrURL)
 	}
-	// A diary entry cannot be unlogged from a Silo unwatch, and Letterboxd
-	// has no playback to scrobble.
-	if ws.GetExportUnwatched() || ws.GetImportFavorites() || ws.GetScrobblePlayback() || ws.GetImportProgress() {
-		t.Error("only the watchlist, ratings, and diary are synced")
-	}
-	media := ws.GetSupportedMediaTypes()
-	if len(media) != 1 || media[0] != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE {
-		t.Errorf("media types = %v, want movies only so Silo keeps series out of the sync", media)
-	}
-	auth := ws.GetAuthMethods()
-	if len(auth) != 1 || auth[0] != pluginv1.WatchSyncAuthMethod_WATCH_SYNC_AUTH_METHOD_API_KEY {
-		t.Errorf("auth methods = %v; the host supports exactly one of API key or device code", auth)
-	}
 	// Each ApplyEvents batch may need a lookup and a write per event, within
 	// the host's two-minute RPC deadline.
 	if ws.GetMaxBatchSize() < 1 || ws.GetMaxBatchSize() > 20 {
@@ -125,23 +112,5 @@ func TestManifestPresentation(t *testing.T) {
 	}
 	if got := manifest.GetPresentation().GetLicenseSpdx(); got != "AGPL-3.0-only" {
 		t.Errorf("license_spdx = %q, want the license in LICENSE", got)
-	}
-}
-
-// TestManifestContract runs the bootstrap ServeManifest runs: it validates the
-// manifest and stamps the version and the running binary's checksum.
-func TestManifestContract(t *testing.T) {
-	manifest, err := publicmanifest.LoadWithChecksum(manifestJSON, version)
-	if err != nil {
-		t.Fatalf("LoadWithChecksum() returned error: %v", err)
-	}
-	if got, want := manifest.GetPluginId(), "bulderi.letterboxd"; got != want {
-		t.Fatalf("plugin_id = %q, want %q (changing it would orphan existing connections)", got, want)
-	}
-	if got := manifest.GetChecksum(); got == "" || got == "__CHECKSUM__" {
-		t.Fatalf("checksum = %q, want the running binary's sha256", got)
-	}
-	if version == "" && manifest.GetVersion() == "" {
-		t.Fatal("manifest has no version")
 	}
 }

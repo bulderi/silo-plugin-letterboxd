@@ -117,6 +117,8 @@ type Provider struct {
 	// idle holds each account's session between calls, by username. Reusing one
 	// saves the next call a TLS handshake and loading a page for a CSRF cookie.
 	idle map[string]*session
+	// diaryLocks holds a lock per account, by lower-case username; see lockDiary.
+	diaryLocks map[string]chan struct{}
 }
 
 // New creates a Provider.
@@ -153,6 +155,7 @@ func New(opts Options) *Provider {
 		accounts:   &accountStore{store: opts.Store, now: now},
 		reads:      map[string]*listRead{},
 		idle:       map[string]*session{},
+		diaryLocks: map[string]chan struct{}{},
 	}
 }
 
@@ -318,6 +321,36 @@ func (p *Provider) keep(sess *session) {
 	})
 }
 
+// lockDiary waits until no other call is adding a diary entry for the account.
+// Silo can send one play in two calls at once, and two profiles can share an
+// account: both calls would find the film missing from the diary and log it.
+// The wait leaves deadlineHeadroom, so the caller can still log the play or
+// answer Silo in time.
+func (p *Provider) lockDiary(ctx context.Context, username string) (unlock func(), err error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-deadlineHeadroom))
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := strings.ToLower(username)
+	p.mu.Lock()
+	lock, ok := p.diaryLocks[key]
+	if !ok {
+		lock = make(chan struct{}, 1)
+		p.diaryLocks[key] = lock
+	}
+	p.mu.Unlock()
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // updated returns the credentials to persist when the site rotated the
 // session cookie; nil when nothing changed.
 func (s *session) updated() *pluginv1.WatchSyncCredentials {
@@ -428,9 +461,6 @@ func faultFor(err error) *pluginv1.WatchSyncFault {
 	case errors.Is(err, errCookieInvalid):
 		return newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL,
 			"Letterboxd does not accept this cookie; connect Letterboxd again with a new one.")
-	case errors.Is(err, letterboxd.ErrSignedOut):
-		return newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL,
-			"Could not stay signed in to Letterboxd; connect Letterboxd again.")
 	case errors.Is(err, letterboxd.ErrForbidden):
 		return newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMISSION_DENIED,
 			"Letterboxd denied access to the list.")

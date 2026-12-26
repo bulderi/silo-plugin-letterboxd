@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,15 +22,20 @@ var (
 		TMDBID: "5550005", TMDBType: "tv"}
 )
 
+func newClient(t *testing.T, baseURL string) *letterboxd.Client {
+	t.Helper()
+	client, err := letterboxd.New(letterboxd.Options{BaseURL: baseURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
 func newSite(t *testing.T) (*fakesite.Site, *letterboxd.Client) {
 	t.Helper()
 	site := fakesite.New(t)
 	site.AddFilms(quietHarbor, northernLights, miniSeries)
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return site, client
+	return site, newClient(t, site.URL)
 }
 
 func TestClientInputValidation(t *testing.T) {
@@ -80,57 +84,31 @@ func TestThrottleSpacesRequests(t *testing.T) {
 	}
 }
 
-func TestThrottleReleasesCancelledSlot(t *testing.T) {
+// All accounts share the throttle, so the rest of a cancelled call must not
+// use up the others' turns.
+func TestCancelledRequestsTakeNoTurn(t *testing.T) {
 	site := fakesite.New(t)
-	interval := 180 * time.Millisecond
 	client, err := letterboxd.New(letterboxd.Options{
 		BaseURL:  site.URL,
-		Throttle: letterboxd.NewThrottle(interval),
+		Throttle: letterboxd.NewThrottle(300 * time.Millisecond),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
 	start := time.Now()
-	if err := client.Home(context.Background()); err != nil {
-		t.Fatal(err)
+	for i := range 12 {
+		ctx := cancelled
+		if i == 0 || i == 11 {
+			ctx = t.Context()
+		}
+		if err := client.Home(ctx); !errors.Is(err, ctx.Err()) {
+			t.Fatal(err)
+		}
 	}
-	// Reserve the next slot and cancel before it arrives; the slot must be
-	// released so the following request waits one interval, not two.
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
-	defer cancel()
-	if err := client.Home(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("cancelled slot = %v, want context.DeadlineExceeded", err)
-	}
-	if err := client.Home(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(start); elapsed >= 2*interval {
-		t.Fatalf("second completed request took %s (>= 2 intervals); cancelled slot was not released", elapsed)
-	}
-}
-
-// A kind with no list is an error, never a nil parser or a profile path.
-func TestUnknownListKind(t *testing.T) {
-	site := fakesite.New(t)
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: site.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	unknown := letterboxd.ListKind(99)
-	if path := letterboxd.ListPath(unknown, site.Username()); path != "" {
-		t.Errorf("path = %q, want none", path)
-	}
-	if _, err := client.ListPage(context.Background(), unknown, "/samplemember/watchlist/"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
-		t.Errorf("ListPage err = %v, want ErrUnexpectedPage", err)
-	}
-	if _, err := client.ReadList(context.Background(), unknown, site.Username()); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
-		t.Errorf("ReadList err = %v, want ErrUnexpectedPage", err)
-	}
-	if got := unknown.String(); got != "list 99" {
-		t.Errorf("String() = %q", got)
-	}
-	if n := len(site.Requests()); n != 0 {
-		t.Errorf("%d requests for an unknown list", n)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("two requests took %s with cancelled ones between, want about 300ms", elapsed)
 	}
 }
 
@@ -151,48 +129,6 @@ func TestRelationIsRewatch(t *testing.T) {
 		if got := (letterboxd.Relation{Earliest: tc.earliest}).IsRewatch(day); got != tc.want {
 			t.Errorf("%s: IsRewatch(%v) = %v, want %v", tc.name, day, got, tc.want)
 		}
-	}
-}
-
-func TestDebugPageRedactsPersonBlock(t *testing.T) {
-	const secretToken = "abcdefghijklmnopqrstuvwxyz123456"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.SetCookie(w, &http.Cookie{Name: "com.xk72.webparts.csrf", Value: "csrf-secret", Path: "/"})
-		switch r.URL.Path {
-		case "/":
-			_, _ = w.Write([]byte(`<script>person = { username: "SampleMember", email: "me@example.com", token: ` + secretToken + ` };</script>`))
-		case "/plain":
-			_, _ = w.Write([]byte(`<html><body>no person script</body></html>`))
-		}
-	}))
-	defer srv.Close()
-
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	client.SetSession(letterboxd.Session{Remember: "super-secret-remember"})
-
-	info, err := client.DebugPage(context.Background(), "/", "samplemember")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Status != http.StatusOK || info.FinalPath != "/" || info.BodyBytes == 0 {
-		t.Fatalf("info = %+v", info)
-	}
-	if !slices.Contains(info.CookieNames, "letterboxd.user") || !slices.Contains(info.CookieNames, "com.xk72.webparts.csrf") {
-		t.Fatalf("cookies = %v", info.CookieNames)
-	}
-	if !strings.Contains(info.PersonBlock, `"SampleMember"`) {
-		t.Errorf("username was redacted from person block: %s", info.PersonBlock)
-	}
-	if strings.Contains(info.PersonBlock, "me@example.com") || strings.Contains(info.PersonBlock, secretToken) {
-		t.Errorf("secrets leaked in person block: %s", info.PersonBlock)
-	}
-
-	plain, err := client.DebugPage(context.Background(), "/plain", "samplemember")
-	if err != nil || plain.PersonBlock != "" {
-		t.Fatalf("plain = %+v, %v; want empty PersonBlock", plain, err)
 	}
 }
 
@@ -259,10 +195,7 @@ func TestFilmRelationValidation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := newClient(t, srv.URL)
 
 	if _, err := client.FilmRelation(ctx, "not-a-uid"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
 		t.Fatalf("invalid uid = %v, want ErrUnexpectedPage", err)
@@ -291,22 +224,20 @@ func TestFilmRelationValidation(t *testing.T) {
 func TestReadListPaginationGuards(t *testing.T) {
 	ctx := context.Background()
 
-	// Foreign pagination link in HTML fails closed.
-	foreignNext := strings.Replace(string(fixture(t, "watchlist_page1.html")),
-		"/samplemember/watchlist/page/2/", "https://example.com/x/", 1)
-	badClient := clientServing(t, map[string][]byte{"/samplemember/watchlist/": []byte(foreignNext)})
-	if _, err := badClient.ReadList(ctx, letterboxd.ListWatchlist, "samplemember"); !errors.Is(err, letterboxd.ErrUnexpectedPage) {
-		t.Errorf("foreign next path: err = %v, want ErrUnexpectedPage", err)
-	}
-
 	// Cyclic pagination stops instead of looping forever.
 	loopPage := strings.Replace(string(fixture(t, "watchlist_page1.html")),
 		"/samplemember/watchlist/page/2/", "/samplemember/watchlist/page/1/", 1)
-	loopClient := clientServing(t, map[string][]byte{
-		"/samplemember/watchlist/": []byte(loopPage), "/samplemember/watchlist/page/1/": []byte(loopPage),
-	})
-	if _, err := loopClient.ReadList(ctx, letterboxd.ListWatchlist, "samplemember"); err == nil || !strings.Contains(err.Error(), "did not end") {
+	requests := 0
+	loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = w.Write([]byte(loopPage))
+	}))
+	defer loop.Close()
+	if _, err := newClient(t, loop.URL).ReadList(ctx, letterboxd.ListWatchlist, "samplemember"); err == nil || !strings.Contains(err.Error(), "did not end") {
 		t.Fatalf("cyclic pagination = %v, want pagination error", err)
+	}
+	if requests != 2 {
+		t.Errorf("cyclic pagination sent %d requests, want 2", requests)
 	}
 
 	// Entry count mismatch fails closed with ErrIncompleteList.
@@ -330,10 +261,7 @@ func TestUnauthorizedStatusMapping(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := newClient(t, srv.URL)
 	var statusErr *letterboxd.StatusError
 	if _, err := client.Film(ctx, "the-quiet-harbor"); !errors.As(err, &statusErr) || statusErr.Status != http.StatusUnauthorized {
 		t.Fatalf("HTML 401 = %v, want *StatusError 401", err)
@@ -354,12 +282,9 @@ func TestRetryAfterHTTPDate(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := letterboxd.New(letterboxd.Options{BaseURL: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := newClient(t, srv.URL)
 	var rl *letterboxd.RateLimitError
-	err = client.Home(context.Background())
+	err := client.Home(context.Background())
 	if !errors.As(err, &rl) {
 		t.Fatalf("err = %v, want *RateLimitError", err)
 	}

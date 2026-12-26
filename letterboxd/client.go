@@ -36,8 +36,9 @@ const (
 	rememberCookie = "letterboxd.user"
 
 	maxBodyBytes = 8 << 20
-	// maxListPages bounds a read if pagination ever loops.
-	maxListPages = 1000
+	// maxListPages bounds a read whose pages never end. It is above what
+	// maxListFilms takes at the site's 28 films a page.
+	maxListPages = 4000
 	// maxListFilms bounds what a read holds in memory. Silo refuses a list
 	// with more items.
 	maxListFilms = 100_000
@@ -102,8 +103,9 @@ func NewThrottle(interval time.Duration) *Throttle { return &Throttle{interval: 
 
 // wait blocks until the next request slot or until ctx ends.
 func (t *Throttle) wait(ctx context.Context) error {
-	if t == nil || t.interval <= 0 {
-		return ctx.Err()
+	// An ended call must not take a slot: every account shares them.
+	if err := ctx.Err(); err != nil || t == nil || t.interval <= 0 {
+		return err
 	}
 	t.mu.Lock()
 	now := time.Now()
@@ -115,26 +117,15 @@ func (t *Throttle) wait(ctx context.Context) error {
 	t.mu.Unlock()
 	wait := time.Until(slot)
 	if wait <= 0 {
-		return ctx.Err()
+		return nil
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		t.release(slot)
 		return ctx.Err()
 	case <-timer.C:
 		return nil
-	}
-}
-
-// release gives back a reserved slot whose request was never sent, when no
-// later reservation depends on it.
-func (t *Throttle) release(slot time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.next.Equal(slot.Add(t.interval)) {
-		t.next = slot
 	}
 }
 
@@ -327,37 +318,6 @@ func (c *Client) Home(ctx context.Context) error {
 	return nil
 }
 
-// PageDebug is a redacted diagnostic summary of one site page.
-type PageDebug struct {
-	Status      int
-	FinalPath   string
-	BodyBytes   int
-	CookieNames []string
-	// PersonBlock is the inline `person = { ... };` script with string values
-	// (other than the caller's username) and long token-like words redacted.
-	PersonBlock string
-}
-
-// DebugPage fetches a page for diagnostics and returns its status, final path,
-// byte count, cookie names (never values), and redacted person script.
-func (c *Client) DebugPage(ctx context.Context, path, username string) (PageDebug, error) {
-	resp, err := c.send(ctx, request{method: http.MethodGet, path: path})
-	if err != nil {
-		return PageDebug{}, err
-	}
-	var cookieNames []string
-	for _, cookie := range c.http.GetCookies(c.rootURL()) {
-		cookieNames = append(cookieNames, cookie.Name)
-	}
-	return PageDebug{
-		Status:      resp.status,
-		FinalPath:   resp.path,
-		BodyBytes:   len(resp.body),
-		CookieNames: cookieNames,
-		PersonBlock: redactPersonBlock(resp.body, username),
-	}, nil
-}
-
 // lists is where each member list starts, relative to the member's page,
 // whether challenged pages may go through FlareSolverr, and how its pages read.
 // Watchlists never go through FlareSolverr because a private watchlist reads
@@ -377,24 +337,16 @@ var lists = map[ListKind]struct {
 
 // String is the list's name: "watchlist", "ratings", or "diary".
 func (k ListKind) String() string {
-	if list, ok := lists[k]; ok {
-		return list.name
-	}
-	return "list " + strconv.Itoa(int(k))
+	return lists[k].name
 }
 
 func memberPath(username string) string {
 	return "/" + url.PathEscape(strings.ToLower(username))
 }
 
-// ListPath is the first page of a member's list of that kind, or "" for a
-// kind there is no such list for.
+// ListPath is the first page of a member's list of that kind.
 func ListPath(kind ListKind, username string) string {
-	list, ok := lists[kind]
-	if !ok {
-		return ""
-	}
-	return memberPath(username) + list.path
+	return memberPath(username) + lists[kind].path
 }
 
 // DiaryDayPath is the page of a member's diary entries for one date, which
@@ -407,10 +359,7 @@ func DiaryDayPath(username string, day time.Time) string {
 // without a valid session is ErrForbidden. A challenged ratings or diary page
 // is loaded through FlareSolverr when one is set; a watchlist page is not.
 func (c *Client) ListPage(ctx context.Context, kind ListKind, path string) (ListPage, error) {
-	list, ok := lists[kind]
-	if !ok {
-		return ListPage{}, fmt.Errorf("%s: %w", kind, ErrUnexpectedPage)
-	}
+	list := lists[kind]
 	return c.fetchListPage(ctx, list.name, path, list.solvable, list.parse)
 }
 

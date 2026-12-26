@@ -3,6 +3,26 @@
 Notable changes to the Letterboxd watch-provider plugin. Versions follow
 `version` in `manifest.json`; each release is tagged `v<version>`.
 
+## 1.0.4 — 2026-12-26
+
+No one needs to connect again. The first sync reads all ratings and diary
+entries once.
+
+- A play is logged in the diary once even when Silo sends it in two calls at the
+  same time. Both could add an entry, and the plugin cannot remove one.
+- Corrected the texts about old plays. Connecting an account again and turning
+  diary logging on before the first sync has finished can log what you watched
+  in between; let that sync finish first.
+- After a profile connects another Letterboxd account, its ratings and diary are
+  read whole at once. Older entries could take up to a week to appear.
+- Lists of more than 1,000 pages, a watchlist of about 28,000 films, no longer
+  fail.
+- A film page that is gone counts as missing also when FlareSolverr loads it,
+  instead of as a changed layout that fails the sync.
+- `lbcheck` takes its test changes back when a step fails halfway. Its `-debug`
+  flag is gone.
+- Removed duplicate code, tests, and release checks.
+
 ## 1.0.3 — 2026-12-23
 
 Fixes from a security review. No sign of any of these being exploited, and no

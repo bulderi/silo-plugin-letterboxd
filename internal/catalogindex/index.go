@@ -5,7 +5,6 @@
 package catalogindex
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -46,10 +45,7 @@ type Binary struct {
 	Checksum string `json:"checksum"`
 }
 
-var (
-	sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	repoPattern   = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-)
+var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 // Options describes one release.
 type Options struct {
@@ -59,13 +55,13 @@ type Options struct {
 	Repository string
 	// Tag is the release tag, which must be "v" plus the manifest version.
 	Tag string
-	// DistDir holds plugin-<os>-<arch> binaries, checksums.txt, and plugin.sigstore.json.
+	// DistDir holds plugin-<os>-<arch> binaries and plugin.sigstore.json.
 	DistDir string
 }
 
-// Build creates the index for one release. It refuses a release whose tag
-// does not match the manifest, or whose binaries do not match checksums.txt,
-// so an index can never point Silo at a binary it would reject.
+// Build creates the index for one release. It refuses a release whose tag does
+// not match the manifest or that lacks a binary or the signature bundle. The
+// release workflow has checked the binaries against the signed checksums.
 func Build(opts Options) (*Index, error) {
 	if !repoPattern.MatchString(opts.Repository) || strings.Contains(opts.Repository, "..") {
 		return nil, fmt.Errorf("repository %q must be in owner/name form", opts.Repository)
@@ -82,15 +78,6 @@ func Build(opts Options) (*Index, error) {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	checksumsFile, err := root.Open("checksums.txt")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = checksumsFile.Close() }()
-	checksums, err := ParseChecksums(checksumsFile)
-	if err != nil {
-		return nil, err
-	}
 
 	base := "https://github.com/" + opts.Repository + "/releases/download/" + url.PathEscape(opts.Tag) + "/"
 	binaries := map[string]Binary{}
@@ -100,18 +87,11 @@ func Build(opts Options) (*Index, error) {
 			return nil, fmt.Errorf("manifest declares platform %s twice", key)
 		}
 		name := "plugin-" + platform.GetOs() + "-" + platform.GetArch()
-		want, ok := checksums[name]
-		if !ok {
-			return nil, fmt.Errorf("checksums.txt has no entry for %s", name)
-		}
-		got, err := fileSHA256(root, name)
+		checksum, err := fileSHA256(root, name)
 		if err != nil {
 			return nil, err
 		}
-		if got != want {
-			return nil, fmt.Errorf("%s does not match its checksum in checksums.txt", name)
-		}
-		binaries[key] = Binary{URL: base + name, Checksum: want}
+		binaries[key] = Binary{URL: base + name, Checksum: checksum}
 	}
 	if len(binaries) == 0 {
 		return nil, fmt.Errorf("manifest declares no supported platforms")
@@ -143,31 +123,6 @@ func (i *Index) Marshal() ([]byte, error) {
 		return nil, err
 	}
 	return append(data, '\n'), nil
-}
-
-// ParseChecksums reads "<sha256>  <file>" lines, as sha256sum writes them.
-func ParseChecksums(r io.Reader) (map[string]string, error) {
-	checksums := map[string]string{}
-	scanner := bufio.NewScanner(r)
-	for line := 1; scanner.Scan(); line++ {
-		text := strings.TrimSpace(scanner.Text())
-		if text == "" {
-			continue
-		}
-		fields := strings.Fields(text)
-		if len(fields) != 2 || !sha256Pattern.MatchString(strings.ToLower(fields[0])) {
-			return nil, fmt.Errorf("checksums.txt line %d: want \"<sha256>  <file>\"", line)
-		}
-		name := strings.TrimPrefix(fields[1], "*")
-		if name == "" || strings.ContainsAny(name, `/\`) {
-			return nil, fmt.Errorf("checksums.txt line %d: invalid file name %q", line, name)
-		}
-		if _, dup := checksums[name]; dup {
-			return nil, fmt.Errorf("checksums.txt line %d: %s listed twice", line, name)
-		}
-		checksums[name] = strings.ToLower(fields[0])
-	}
-	return checksums, scanner.Err()
 }
 
 func fileSHA256(root *os.Root, name string) (string, error) {

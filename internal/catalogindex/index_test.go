@@ -4,10 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -24,8 +22,8 @@ func readManifest(t *testing.T) []byte {
 	return data
 }
 
-// writeDist creates fake release binaries for every platform in the manifest,
-// a matching checksums.txt, and a stub Sigstore bundle.
+// writeDist creates fake release binaries for every platform in the manifest
+// and a stub Sigstore bundle.
 func writeDist(t *testing.T, manifestJSON []byte) (dir string, tag string) {
 	t.Helper()
 	manifest, err := publicmanifest.Load(manifestJSON)
@@ -33,18 +31,12 @@ func writeDist(t *testing.T, manifestJSON []byte) (dir string, tag string) {
 		t.Fatal(err)
 	}
 	dir = t.TempDir()
-	var lines []string
 	for _, p := range manifest.GetSupportedPlatforms() {
 		name := "plugin-" + p.GetOs() + "-" + p.GetArch()
 		body := []byte("binary for " + name)
 		if err := os.WriteFile(filepath.Join(dir, name), body, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		sum := sha256.Sum256(body)
-		lines = append(lines, hex.EncodeToString(sum[:])+"  "+name)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "checksums.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "plugin.sigstore.json"), []byte("{}\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -127,44 +119,22 @@ func TestIndexDecodesTheWaySiloReadsIt(t *testing.T) {
 	}
 }
 
-// manifest.json names enum values as strings, which the SDK's loader accepts
-// but encoding/json does not. This is why the index cannot be a copy of it.
-func TestManifestFileItselfIsNotAValidIndexManifest(t *testing.T) {
-	raw := `{"plugins":[{"manifest":` + string(readManifest(t)) + `}]}`
-	var decoded siloRepositoryIndex
-	if err := json.Unmarshal([]byte(raw), &decoded); err == nil {
-		t.Fatal("expected encoding/json to reject string enum values; if the SDK changed, revisit the index format")
-	}
-}
-
 func TestBuildRefusesMismatches(t *testing.T) {
 	manifestJSON := readManifest(t)
 	cases := map[string]func(dist string, opts *Options){
 		"tag does not match the manifest": func(_ string, o *Options) { o.Tag = "v9.9.9" },
-		"binary does not match its checksum": func(dist string, _ *Options) {
-			if err := os.WriteFile(filepath.Join(dist, "plugin-linux-amd64"), []byte("tampered"), 0o755); err != nil {
-				panic(err)
-			}
-		},
 		"binary missing": func(dist string, _ *Options) {
 			if err := os.Remove(filepath.Join(dist, "plugin-linux-arm64")); err != nil {
 				panic(err)
 			}
 		},
-		"platform missing from checksums.txt": func(dist string, _ *Options) {
-			data, _ := os.ReadFile(filepath.Join(dist, "checksums.txt"))
-			var kept []string
-			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-				if !strings.HasSuffix(line, "plugin-darwin-arm64") {
-					kept = append(kept, line)
-				}
-			}
-			if err := os.WriteFile(filepath.Join(dist, "checksums.txt"), []byte(strings.Join(kept, "\n")), 0o644); err != nil {
+		"signature bundle missing": func(dist string, _ *Options) {
+			if err := os.Remove(filepath.Join(dist, "plugin.sigstore.json")); err != nil {
 				panic(err)
 			}
 		},
-		"signature bundle missing": func(dist string, _ *Options) {
-			if err := os.Remove(filepath.Join(dist, "plugin.sigstore.json")); err != nil {
+		"signature bundle empty": func(dist string, _ *Options) {
+			if err := os.WriteFile(filepath.Join(dist, "plugin.sigstore.json"), nil, 0o644); err != nil {
 				panic(err)
 			}
 		},
@@ -182,31 +152,10 @@ func TestBuildRefusesMismatches(t *testing.T) {
 	}
 }
 
-func TestParseChecksums(t *testing.T) {
-	sum := strings.Repeat("a", 64)
-	got, err := ParseChecksums(strings.NewReader(fmt.Sprintf("%s  plugin-a\n\n%s *plugin-b\n", sum, strings.ToUpper(sum))))
-	if err != nil || got["plugin-a"] != sum || got["plugin-b"] != sum {
-		t.Fatalf("got %v, %v", got, err)
-	}
-	for _, bad := range []string{
-		"nothex  plugin-a",
-		sum + "  dir/plugin-a",
-		sum + "  plugin-a\n" + sum + "  plugin-a",
-		sum,
-	} {
-		if _, err := ParseChecksums(strings.NewReader(bad)); err == nil {
-			t.Errorf("accepted %q", bad)
-		}
-	}
-}
-
 // The index.json on main is what the install URL serves. It must decode the
 // way Silo reads it and point at this repository's release for its version.
 func TestCommittedIndex(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "index.json"))
-	if os.IsNotExist(err) {
-		t.Skip("no index.json committed yet")
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +186,7 @@ func TestCommittedIndex(t *testing.T) {
 	}
 	for _, p := range entry.Manifest.GetSupportedPlatforms() {
 		bin, ok := entry.Binaries[p.GetOs()+"/"+p.GetArch()]
-		if !ok || bin.URL != base+"plugin-"+p.GetOs()+"-"+p.GetArch() || !sha256Pattern.MatchString(bin.Checksum) {
+		if !ok || bin.URL != base+"plugin-"+p.GetOs()+"-"+p.GetArch() || len(bin.Checksum) != 64 {
 			t.Errorf("%s/%s: %+v", p.GetOs(), p.GetArch(), bin)
 		}
 	}

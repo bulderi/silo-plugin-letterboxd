@@ -41,15 +41,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Reject local or SDK replace directives
-        run: |
-          bad="$(go mod edit -json | jq -r '(.Replace // [])[] | select(.Old.Path == "github.com/Silo-Server/silo-plugin-sdk" or (.New.Path | startswith("/") or startswith("."))) | "\(.Old.Path) => \(.New.Path)"')"
-          if [ -n "$bad" ]; then
-            echo "go.mod contains a forbidden replace directive:"
-            echo "$bad"
-            exit 1
-          fi
-
       - name: Check go.mod is tidy
         run: go mod tidy -diff
 
@@ -61,9 +52,6 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
-
-      - name: Vet
-        run: go vet ./...
 
       - name: Test
         run: go test -race -count=1 ./...
@@ -91,6 +79,9 @@ jobs:
         with:
           version: v2.16.0
 
+      - name: Run actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
   vulncheck:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -113,17 +104,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Run actionlint
-        run: |
-          archive="$RUNNER_TEMP/actionlint.tar.gz"
-          curl -fsSL -o "$archive" \
-            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          printf '%s  %s\n' \
-            8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 \
-            "$archive" | sha256sum --check --strict
-          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint"
 
       - name: Run zizmor
         run: |

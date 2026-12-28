@@ -6,15 +6,15 @@ on:
       - main
   pull_request:
   schedule:
-    - cron: '35 4 * * 1'
+    - cron: '17 4 * * 1'
   workflow_dispatch:
   # The release workflow runs these checks before it builds anything.
   workflow_call:
     inputs:
       skip-build-all:
-        description: Skip building every release platform
-        type: boolean
+        description: Skip cross-platform builds (already built by the release workflow)
         required: false
+        type: boolean
         default: false
 
 permissions:
@@ -41,11 +41,12 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Check go.mod is tidy
+      - name: Check go.mod and go.sum tidiness
         run: go mod tidy -diff
 
       - name: Check formatting
         run: |
+          set -euo pipefail
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
             echo "These files need gofmt:"
@@ -94,8 +95,11 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0 && govulncheck -scan=symbol -show=verbose ./...
+      - name: Scan for vulnerabilities
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          govulncheck -scan=symbol -show=verbose ./...
 
   workflow-lint:
     runs-on: ubuntu-latest
@@ -105,13 +109,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run zizmor
+      - name: Install and run zizmor
+        env:
+          ZIZMOR_VERSION: 1.33.1
+          ZIZMOR_SHA256: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
         run: |
+          set -euo pipefail
           archive="$RUNNER_TEMP/zizmor.tar.gz"
-          curl -fsSL -o "$archive" \
-            https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
-          printf '%s  %s\n' \
-            3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43 \
-            "$archive" | sha256sum --check --strict
-          tar -xzf "$archive" -C "$RUNNER_TEMP" zizmor
-          "$RUNNER_TEMP/zizmor" --no-online-audits .github/workflows
+          dir="$RUNNER_TEMP/zizmor"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz" \
+            -o "$archive"
+          printf '%s  %s\n' "$ZIZMOR_SHA256" "$archive" | sha256sum --check --strict -
+          mkdir -p "$dir"
+          tar -xzf "$archive" -C "$dir" zizmor
+          "$dir/zizmor" --no-online-audits .github/workflows

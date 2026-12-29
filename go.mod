@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/Silo-Server/silo-plugin-sdk v0.41.0
-	github.com/bogdanfinn/fhttp v0.7.3
+	github.com/bogdanfinn/fhttp v0.7.4
 	github.com/bogdanfinn/tls-client v1.18.1
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/go-plugin v1.8.0
@@ -18,7 +18,7 @@ require (
 	github.com/bdandy/go-errors v1.2.2 // indirect
 	github.com/bdandy/go-socks4 v1.2.3 // indirect
 	github.com/bogdanfinn/quic-go-utls v1.0.13-utls // indirect
-	github.com/bogdanfinn/utls v1.8.2-barnius // indirect
+	github.com/bogdanfinn/utls v1.8.3-barnius // indirect
 	github.com/bogdanfinn/websocket v1.5.9-barnius // indirect
 	github.com/fatih/color v1.19.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
